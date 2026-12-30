@@ -836,18 +836,27 @@ registrable domain)` in `web_site_authorizations` (migration `00928`):
   `GET /v0/rooms/:roomId/live-viewport` (returning both `viewports[]` and
   backwards-compatible `viewport`),
   `GET /v0/rooms/:roomId/live-viewport/:sessionId/frame`,
-  `POST /v0/rooms/:roomId/live-viewport/:sessionId/control`, and
+  `POST /v0/rooms/:roomId/live-viewport/:sessionId/control` (`pause`/`resume`
+  and one-step `takeover` upgrade with optional `forceForeground` returning
+  `{ paused, pauseBudgetRemainingSec, takeover?, lease? }`), and
   `GET /v0/rooms/:roomId/browser-takeover/:id/cover` (read-only static cover
   JPEG without claiming). Metadata discovery never triggers frame capture;
-  `/frame` and `/control` return `410` for ended sessions and `409` for
-  transient capture/budget/takeover conflicts (reserving `404` strictly for
+  `/frame`, `/control`, and `/browser-takeover/:id` return `410` for ended
+  sessions/closed windows and `409` for transient capture/budget/takeover
+  conflicts (passing through allowlisted structured `{ code, message }` bridge
+  errors such as `DESKTOP_USER_ACTIVE`, `DESKTOP_LOCKED`, `WINDOW_NOT_FRONT`,
+  `SECURE_INPUT_BLOCKED`, `SYSTEM_PROMPT_BLOCKED`, `ELEVATED_WINDOW_BLOCKED`,
+  and `ACCESSIBILITY_PERMISSION_REQUIRED`, while reserving `404` strictly for
   unconfigured/unsupported hosts so mobile `WeakSet` downgrade caches are never
   poisoned). Frame and cover responses are bounded to 2 MiB and never
   persisted or cached (`Cache-Control: no-store`). TeamHub also subscribes to
   `/browser-takeover/lifecycle/wait` to persist `browser_takeover` decision
-  cards and collapse them with structured `outcome_code` (`returned`,
-  `cancelled`, `stopped_by_user`, `expired`, `lost`) on lease-less or leased
-  settlement and `POST /v0/decisions/:decisionId` (`done` / `skipped`).
+  cards (supporting `user_requested` and skipping cards/push alerts/DB lookups
+  when `originatedFromObserve` is true) and collapse them with structured
+  `outcome_code` (`returned`, `cancelled`, `stopped_by_user`, `expired`, `lost`)
+  on lease-less or leased settlement and `POST /v0/decisions/:decisionId`
+  (`done` / `skipped`, preserving `pending` cards when `/decision-settle`
+  returns `409`).
 - Mobile Gateway (`internal/mobilegateway`) runs whenever `LINGER_SECRET_SEED`
   supplies a static key secret (without one, pairing and relay endpoints answer
   `503 MOBILE_UNAVAILABLE`). It keeps one Relay control link per

@@ -45,8 +45,13 @@ func makeTestJPEG(t *testing.T, width, height int, fill color.RGBA) []byte {
 
 func testLiveViewportFixture(t *testing.T) (*takeoverBridge, *Manager, *operation, takeoverRun) {
 	t.Helper()
+	journal, err := openJournal(filepath.Join(t.TempDir(), "journal.json"))
+	if err != nil {
+		t.Fatalf("open test journal: %v", err)
+	}
 	m := &Manager{
 		goos:       "darwin",
+		journal:    journal,
 		operations: map[*operation]bool{},
 	}
 	b := &takeoverBridge{
@@ -66,8 +71,12 @@ func testLiveViewportFixture(t *testing.T) (*takeoverBridge, *Manager, *operatio
 	}
 	gate := newPauseGate(10 * time.Minute)
 	t.Cleanup(gate.Close)
+	opCtx, opCancel := context.WithCancel(t.Context())
+	t.Cleanup(opCancel)
 	op := &operation{
 		manager: m,
+		ctx:     opCtx,
+		cancel:  opCancel,
 		spec: provider.OperationSpec{
 			ExecutionRunRef: run.RunID,
 			ScopeID:         run.ContextKey,
@@ -159,10 +168,12 @@ func TestLiveViewportDiscoveryZeroCaptureOverhead(t *testing.T) {
 		t.Fatalf("expected 1 active viewport, got %+v", resp)
 	}
 	v := resp.Viewport
+	wantCanTakeover := desktopWindowTakeoverSupported()
 	if v.Mode != "observing" || v.SessionID != "vp_test_1" || v.RunID != "run_1" || v.TaskID != "task_1" ||
 		v.AgentActorID != "actor_agent_1" || v.Source != "desktop_window" || v.AppName != "Notes" ||
 		v.BundleID != "com.apple.Notes" || v.Summary != "Searching notes for travel itinerary" ||
-		v.Paused || v.PauseBudgetRemainingSec != 600 || !v.CanPause || !v.CanObserveFrame || v.CanTakeover {
+		v.Paused || v.PauseBudgetRemainingSec != 600 || !v.CanPause || !v.CanObserveFrame ||
+		v.CanTakeover != wantCanTakeover || v.AllowBlindKeyboard != wantCanTakeover {
 		t.Fatalf("unexpected viewport state: %+v", v)
 	}
 	if got := captureCalls.Load(); got != 0 {

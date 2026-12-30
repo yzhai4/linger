@@ -2,6 +2,7 @@ package localtools
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 )
 
 type liveViewportRequest struct {
@@ -39,16 +42,23 @@ type liveViewportControlRequest struct {
 	ViewportSessionID string        `json:"viewportSessionId"`
 	Runs              []takeoverRun `json:"runs"`
 	Action            string        `json:"action"`
+	ForceForeground   bool          `json:"forceForeground,omitempty"`
 }
 
 type liveViewportTakeover struct {
-	ID        string    `json:"id"`
-	Origin    string    `json:"origin"`
-	Kind      string    `json:"kind"`
-	Status    string    `json:"status"`
-	ExpiresAt time.Time `json:"expiresAt"`
-	TaskID    string    `json:"taskId,omitempty"`
-	HasCover  bool      `json:"hasCover,omitempty"`
+	ID                    string    `json:"id"`
+	Origin                string    `json:"origin,omitempty"`
+	Kind                  string    `json:"kind"`
+	Status                string    `json:"status"`
+	ExpiresAt             time.Time `json:"expiresAt"`
+	TaskID                string    `json:"taskId,omitempty"`
+	HasCover              bool      `json:"hasCover,omitempty"`
+	Source                string    `json:"source,omitempty"`
+	AppName               string    `json:"appName,omitempty"`
+	BundleID              string    `json:"bundleId,omitempty"`
+	AllowBlindKeyboard    bool      `json:"allowBlindKeyboard,omitempty"`
+	DesktopBusy           bool      `json:"desktopBusy,omitempty"`
+	OriginatedFromObserve bool      `json:"originatedFromObserve,omitempty"`
 }
 
 type liveViewportState struct {
@@ -66,6 +76,8 @@ type liveViewportState struct {
 	CanPause                bool                  `json:"canPause"`
 	CanObserveFrame         bool                  `json:"canObserveFrame"`
 	CanTakeover             bool                  `json:"canTakeover"`
+	AllowBlindKeyboard      bool                  `json:"allowBlindKeyboard,omitempty"`
+	DesktopBusy             bool                  `json:"desktopBusy,omitempty"`
 	Takeover                *liveViewportTakeover `json:"takeover,omitempty"`
 }
 
@@ -75,8 +87,10 @@ type liveViewportResponse struct {
 }
 
 type liveViewportControlResponse struct {
-	Paused                  bool `json:"paused"`
-	PauseBudgetRemainingSec int  `json:"pauseBudgetRemainingSec"`
+	Paused                  bool                  `json:"paused"`
+	PauseBudgetRemainingSec int                   `json:"pauseBudgetRemainingSec"`
+	Takeover                *liveViewportTakeover `json:"takeover,omitempty"`
+	Lease                   string                `json:"lease,omitempty"`
 }
 
 func (b *takeoverBridge) activeOperations() []*operation {
@@ -191,14 +205,20 @@ func (b *takeoverBridge) activeTakeoverForRuns(runs []takeoverRun) (*liveViewpor
 				}
 			}
 		}
+		source := h.effectiveSource()
 		takeover := &liveViewportTakeover{
-			ID:        h.id,
-			Origin:    h.origin,
-			Kind:      h.kind,
-			Status:    h.status,
-			ExpiresAt: h.expires.UTC(),
-			TaskID:    run.TaskID,
-			HasCover:  len(h.coverJPEG) > 0,
+			ID:                    h.id,
+			Origin:                h.origin,
+			Kind:                  h.kind,
+			Status:                h.status,
+			ExpiresAt:             h.expires.UTC(),
+			TaskID:                run.TaskID,
+			HasCover:              len(h.coverJPEG) > 0,
+			Source:                source,
+			AppName:               appName,
+			BundleID:              bundleID,
+			AllowBlindKeyboard:    h.allowBlindKeyboard,
+			OriginatedFromObserve: h.originatedFromObserve,
 		}
 		return &liveViewportState{
 			Mode:                    liveViewportModeTakeover,
@@ -206,7 +226,7 @@ func (b *takeoverBridge) activeTakeoverForRuns(runs []takeoverRun) (*liveViewpor
 			RunID:                   run.RunID,
 			TaskID:                  run.TaskID,
 			AgentActorID:            run.AgentActorID,
-			Source:                  h.effectiveSource(),
+			Source:                  source,
 			AppName:                 appName,
 			BundleID:                bundleID,
 			Summary:                 summary,
@@ -215,22 +235,89 @@ func (b *takeoverBridge) activeTakeoverForRuns(runs []takeoverRun) (*liveViewpor
 			CanPause:                false,
 			CanObserveFrame:         false,
 			CanTakeover:             h.allowsInteractiveControl(),
+			AllowBlindKeyboard:      h.allowBlindKeyboard,
 			Takeover:                takeover,
 		}, h
 	}
 	return nil, nil
 }
 
+func (b *takeoverBridge) hasActiveTakeover() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.reserving {
+		return true
+	}
+	return b.current != nil && (b.current.status == "pending" || b.current.status == "controlled")
+}
+
+func (b *takeoverBridge) canUpgradeViewportSource(ctx context.Context, snap operationViewportSnapshot) bool {
+	if b == nil || b.manager == nil || snap.closing {
+		return false
+	}
+	switch snap.source {
+	case liveViewportSourceAgentBrowser:
+		return b.canObserveOperationFrame(snap)
+	case liveViewportSourceDesktopWindow:
+		if snap.windowID == 0 || snap.pid <= 0 {
+			return false
+		}
+		if permission.IsProtectedMacApp(snap.bundleID) {
+			return false
+		}
+		if !desktopWindowTakeoverSupported() && b.manager.desktopTakeoverBackendFn == nil {
+			return false
+		}
+		checkCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+		isEveryday := b.manager.isEverydayBrowserPIDForTakeover(checkCtx, snap.pid)
+		cancel()
+		if isEveryday {
+			return false
+		}
+		return b.canObserveOperationFrame(snap)
+	case liveViewportSourceUserChrome:
+		return false
+	default:
+		return false
+	}
+}
+
 func (b *takeoverBridge) resolveViewportState(req liveViewportRequest) liveViewportResponse {
+	return b.resolveViewportStateCtx(context.Background(), req)
+}
+
+func (b *takeoverBridge) resolveViewportStateCtx(ctx context.Context, req liveViewportRequest) liveViewportResponse {
 	viewports := make([]liveViewportState, 0)
 	var takeoverRunKey *takeoverRun
+	desktopBusyCached := false
+	desktopBusyChecked := false
+	checkDesktopBusy := func() bool {
+		if desktopBusyChecked {
+			return desktopBusyCached
+		}
+		desktopBusyChecked = true
+		if b.manager != nil {
+			busyCtx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+			desktopBusyCached = b.manager.isDesktopBusyForTakeover(busyCtx)
+			cancel()
+		}
+		return desktopBusyCached
+	}
 	if state, h := b.activeTakeoverForRuns(req.Runs); state != nil {
+		if state.Source == liveViewportSourceDesktopWindow {
+			busy := checkDesktopBusy()
+			state.DesktopBusy = busy
+			if state.Takeover != nil {
+				state.Takeover.DesktopBusy = busy
+			}
+		}
 		viewports = append(viewports, *state)
 		if h != nil {
 			key := h.run
 			takeoverRunKey = &key
 		}
 	}
+	hasTakeover := b.hasActiveTakeover()
 
 	type candidate struct {
 		op       *operation
@@ -303,6 +390,12 @@ func (b *takeoverBridge) resolveViewportState(req liveViewportRequest) liveViewp
 		if appName == "" {
 			appName = "Desktop"
 		}
+		canTakeover := !hasTakeover && b.canUpgradeViewportSource(ctx, c.snap)
+		allowBlindKeyboard := c.snap.source == liveViewportSourceDesktopWindow && canTakeover
+		desktopBusy := false
+		if c.snap.source == liveViewportSourceDesktopWindow && canTakeover {
+			desktopBusy = checkDesktopBusy()
+		}
 		viewports = append(viewports, liveViewportState{
 			Mode:                    liveViewportModeObserving,
 			SessionID:               c.snap.sessionID,
@@ -317,7 +410,9 @@ func (b *takeoverBridge) resolveViewportState(req liveViewportRequest) liveViewp
 			PauseBudgetRemainingSec: remainingSec,
 			CanPause:                canPause,
 			CanObserveFrame:         b.canObserveOperationFrame(c.snap),
-			CanTakeover:             false,
+			CanTakeover:             canTakeover,
+			AllowBlindKeyboard:      allowBlindKeyboard,
+			DesktopBusy:             desktopBusy,
 		})
 	}
 
@@ -368,7 +463,7 @@ func (b *takeoverBridge) serveLiveViewport(w http.ResponseWriter, r *http.Reques
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	resp := b.resolveViewportState(req)
+	resp := b.resolveViewportStateCtx(r.Context(), req)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(resp)
@@ -421,7 +516,7 @@ func (b *takeoverBridge) serveLiveViewportFrame(w http.ResponseWriter, r *http.R
 		return
 	}
 	defer op.active.Done()
-	if returnedID, _ := op.pages.returnedTarget(); returnedID != "" {
+	if op.liveViewportFrameBlockedByReturnedTarget() {
 		w.WriteHeader(http.StatusConflict)
 		return
 	}
@@ -453,10 +548,9 @@ func (b *takeoverBridge) serveLiveViewportFrame(w http.ResponseWriter, r *http.R
 		}
 		if err != nil {
 			if hasCached && r.Context().Err() == nil && !op.viewportTakeoverBusy.Load() && !b.isTakeoverSession(req.Runs, req.ViewportSessionID) {
-				returnedID, _ := op.pages.returnedTarget()
 				latest := op.viewportSnapshot()
 				postWaitGen := op.viewportPageGen.Load()
-				if returnedID == "" && !latest.closing && latest.source == liveViewportSourceUserChrome &&
+				if !op.liveViewportFrameBlockedByReturnedTarget() && !latest.closing && latest.source == liveViewportSourceUserChrome &&
 					latest.userChromeClient == snap.userChromeClient && userChromeObservable(latest) &&
 					postWaitGen == preWaitGen {
 					if fresh, stillFresh := op.freshCachedViewportFrame(latest.source, latest.userChromeClient, maxWidth, postWaitGen, time.Now()); stillFresh {
@@ -495,7 +589,7 @@ func (b *takeoverBridge) serveLiveViewportFrame(w http.ResponseWriter, r *http.R
 		w.WriteHeader(http.StatusConflict)
 		return
 	}
-	if returnedID, _ := op.pages.returnedTarget(); returnedID != "" {
+	if op.liveViewportFrameBlockedByReturnedTarget() {
 		w.WriteHeader(http.StatusConflict)
 		return
 	}
@@ -580,8 +674,12 @@ func (b *takeoverBridge) serveLiveViewportControl(w http.ResponseWriter, r *http
 	var req liveViewportControlRequest
 	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req) != nil ||
 		req.PhoneID == "" || req.SessionID == "" || req.RoomID == "" || req.ViewportSessionID == "" ||
-		(req.Action != "pause" && req.Action != "resume") {
+		(req.Action != "pause" && req.Action != "resume" && req.Action != "takeover") {
 		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if req.Action == "takeover" {
+		b.serveLiveViewportTakeoverUpgrade(w, r, req)
 		return
 	}
 	if b.isTakeoverSession(req.Runs, req.ViewportSessionID) {
@@ -606,6 +704,425 @@ func (b *takeoverBridge) serveLiveViewportControl(w http.ResponseWriter, r *http
 		Paused:                  paused,
 		PauseBudgetRemainingSec: durationToRemainingSec(remaining),
 	})
+}
+
+const liveViewportTakeoverDrainLimit = 3 * time.Second
+
+func (op *operation) liveViewportFrameBlockedByReturnedTarget() bool {
+	returnedID, _ := op.pages.returnedTarget()
+	return returnedID != "" && (op.pauseGate == nil || !op.pauseGate.IsPaused())
+}
+
+type observeTakeoverUpgradeState struct {
+	op            *operation
+	snap          operationViewportSnapshot
+	matchedRun    takeoverRun
+	req           liveViewportControlRequest
+	lane          chan struct{}
+	desktopHeld   *bool
+	published     *bool
+	activeHeld    *bool
+	rem           time.Duration
+	now           time.Time
+	expires       time.Time
+	opCtx         context.Context
+	runKey        takeoverRun
+	rollbackPause func()
+}
+
+func (b *takeoverBridge) serveLiveViewportTakeoverUpgrade(w http.ResponseWriter, r *http.Request, req liveViewportControlRequest) {
+	if b.isTakeoverSession(req.Runs, req.ViewportSessionID) {
+		writeTakeoverBridgeResponse(w, http.StatusConflict, newTakeoverConflictErr("TAKEOVER_BUSY", "Another takeover session is already active"))
+		return
+	}
+	op, snap, matchedRun, ok := b.matchAuthorizedSession(req.Runs, req.ViewportSessionID)
+	if !ok {
+		writeTakeoverBridgeResponse(w, http.StatusGone, newTakeoverGoneErr("BROWSER_TAKEOVER_GONE", "This page is no longer available"))
+		return
+	}
+	if !op.enterActive() {
+		writeTakeoverBridgeResponse(w, http.StatusGone, newTakeoverGoneErr("BROWSER_TAKEOVER_GONE", "This page is no longer available"))
+		return
+	}
+	activeHeld := true
+	defer func() {
+		if activeHeld {
+			op.active.Done()
+		}
+	}()
+
+	if !b.canUpgradeViewportSource(r.Context(), snap) {
+		writeTakeoverBridgeResponse(w, http.StatusConflict, newTakeoverConflictErr("TAKEOVER_BUSY", "Interactive takeover is unavailable for this viewport"))
+		return
+	}
+
+	// Step 1: Atomically reserve takeover slot under b.mu.
+	b.mu.Lock()
+	occupied := b.reserving || (b.current != nil && (b.current.status == "pending" || b.current.status == "controlled"))
+	if !occupied {
+		b.reserving = true
+	}
+	b.mu.Unlock()
+	if occupied {
+		writeTakeoverBridgeResponse(w, http.StatusConflict, newTakeoverConflictErr("TAKEOVER_BUSY", "Another takeover session is already active"))
+		return
+	}
+	published := false
+	defer func() {
+		if !published {
+			b.mu.Lock()
+			b.reserving = false
+			b.mu.Unlock()
+		}
+	}()
+
+	// Step 2: Atomically pause the Agent and record whether it was already paused
+	// so rollback on timeout/error never resumes an Agent the user explicitly paused.
+	_, wasAlreadyPaused, rem, pauseErr := op.pauseGate.TrySetPausedDetailed(true)
+	if pauseErr != nil {
+		writeTakeoverBridgeResponse(w, http.StatusConflict, newTakeoverConflictErr("TAKEOVER_BUSY", "Pause is unavailable for this session"))
+		return
+	}
+	op.syncWindowSharePaused(true)
+	rollbackPause := func() {
+		if !wasAlreadyPaused {
+			_, _, _ = op.pauseGate.TrySetPaused(false)
+			op.syncWindowSharePaused(false)
+		}
+	}
+
+	// Step 3: Wait up to 3s for any in-flight Agent step to finish and release desktopLane.
+	drainCtx, drainCancel := context.WithTimeout(r.Context(), liveViewportTakeoverDrainLimit)
+	defer drainCancel()
+	lane := op.manager.lane(desktopLane)
+	select {
+	case lane <- struct{}{}:
+	case <-drainCtx.Done():
+		rollbackPause()
+		writeTakeoverBridgeResponse(w, http.StatusConflict, newTakeoverConflictErr("AGENT_ACTION_IN_FLIGHT", "Current step is still finishing; try again shortly"))
+		return
+	}
+	desktopHeld := true
+	defer func() {
+		if desktopHeld {
+			<-lane
+			desktopHeld = false
+		}
+	}()
+
+	snap = op.viewportSnapshot()
+	if snap.closing || snap.source == "" {
+		rollbackPause()
+		writeTakeoverBridgeResponse(w, http.StatusGone, newTakeoverGoneErr("WINDOW_CLOSED", "Target window was closed"))
+		return
+	}
+
+	now := time.Now()
+	opCtx := op.ctx
+	if opCtx == nil {
+		opCtx = context.Background()
+	}
+	st := observeTakeoverUpgradeState{
+		op:            op,
+		snap:          snap,
+		matchedRun:    matchedRun,
+		req:           req,
+		lane:          lane,
+		desktopHeld:   &desktopHeld,
+		published:     &published,
+		activeHeld:    &activeHeld,
+		rem:           rem,
+		now:           now,
+		expires:       now.Add(phoneWaitLimit),
+		opCtx:         opCtx,
+		runKey:        op.takeoverRunKey(),
+		rollbackPause: rollbackPause,
+	}
+
+	switch snap.source {
+	case liveViewportSourceDesktopWindow:
+		b.upgradeDesktopWindowFromObserve(w, r, st)
+	case liveViewportSourceAgentBrowser:
+		b.upgradeAgentBrowserFromObserve(w, r, drainCtx, st)
+	default:
+		rollbackPause()
+		writeTakeoverBridgeResponse(w, http.StatusConflict, newTakeoverConflictErr("TAKEOVER_BUSY", "Interactive takeover is unavailable for this viewport"))
+	}
+}
+
+func (b *takeoverBridge) upgradeDesktopWindowFromObserve(w http.ResponseWriter, r *http.Request, st observeTakeoverUpgradeState) {
+	op := st.op
+	snap := st.snap
+	if snap.pid <= 0 || snap.windowID == 0 || permission.IsProtectedMacApp(snap.bundleID) ||
+		b.manager.isEverydayBrowserPIDForTakeover(r.Context(), snap.pid) {
+		st.rollbackPause()
+		writeTakeoverBridgeResponse(w, http.StatusConflict, newTakeoverConflictErr("TAKEOVER_BUSY", "Interactive takeover is unavailable for this window"))
+		return
+	}
+	backend := b.manager.newDesktopWindowBackend()
+	if backend == nil {
+		st.rollbackPause()
+		writeTakeoverBridgeResponse(w, http.StatusConflict, newTakeoverConflictErr("TAKEOVER_BUSY", "Desktop takeover is unavailable"))
+		return
+	}
+	appName := snap.appName
+	if appName == "" {
+		appName = "Desktop"
+	}
+	page := newDesktopWindowTakeoverPage(snap.pid, snap.windowID, appName, snap.bundleID, backend)
+	claimCtx, claimCancel := context.WithTimeout(r.Context(), 5*time.Second)
+	claimErr := page.claim(claimCtx, st.req.ForceForeground)
+	claimCancel()
+	if claimErr != nil {
+		if berr, ok := asTakeoverBridgeErr(claimErr); ok {
+			if !berr.ReleaseToPending {
+				st.rollbackPause()
+			}
+			writeTakeoverBridgeResponse(w, berr.HTTPStatus, berr)
+			return
+		}
+		st.rollbackPause()
+		writeTakeoverBridgeResponse(w, http.StatusGone, newTakeoverGoneErr("WINDOW_CLOSED", "Target window was closed"))
+		return
+	}
+
+	// Freeze 10m observe-pause budget while controlled; takeover idle/disconnect limits govern.
+	op.pauseGate.SetTakeoverFrozen(true)
+	op.viewportTakeoverBusy.Store(true)
+	handoffCtx, handoffCancel := context.WithCancel(st.opCtx)
+	lease := rand.Text()
+	h := &handoff{
+		desktop:               st.lane,
+		hasDesktop:            true,
+		ctx:                   st.opCtx,
+		opCtx:                 handoffCtx,
+		opCancel:              handoffCancel,
+		run:                   st.runKey,
+		id:                    rand.Text(),
+		origin:                "",
+		kind:                  "user_requested",
+		status:                "controlled",
+		expires:               st.expires,
+		done:                  make(chan struct{}),
+		page:                  page,
+		phone:                 st.req.PhoneID,
+		session:               st.req.SessionID,
+		lease:                 lease,
+		last:                  st.now,
+		lastInput:             st.now,
+		sessionID:             snap.sessionID,
+		appName:               appName,
+		bundleID:              snap.bundleID,
+		source:                liveViewportSourceDesktopWindow,
+		allowBlindKeyboard:    true,
+		originatedFromObserve: true,
+		cleanupFn: func(state string) {
+			op.viewportTakeoverBusy.Store(false)
+			op.pauseGate.SetTakeoverFrozen(false)
+			if state == "returned" {
+				_, _, _ = op.pauseGate.TrySetPaused(false)
+				op.syncWindowSharePaused(false)
+				op.invalidateCuaSnapshotsAfterPause()
+			} else {
+				op.pauseGate.BumpRevision()
+				op.invalidateCuaSnapshotsAfterPause()
+			}
+		},
+	}
+	*st.desktopHeld = false
+	b.mu.Lock()
+	b.current = h
+	b.reserving = false
+	*st.published = true
+	b.notifyLifecycleLocked()
+	b.mu.Unlock()
+	*st.activeHeld = false
+	go b.monitorObserveTakeover(st.opCtx, h, nil, op.active.Done)
+
+	writeTakeoverBridgeResponse(w, http.StatusOK, liveViewportControlResponse{
+		Paused:                  true,
+		PauseBudgetRemainingSec: durationToRemainingSec(st.rem),
+		Lease:                   lease,
+		Takeover: &liveViewportTakeover{
+			ID:                    h.id,
+			Kind:                  h.kind,
+			Status:                h.status,
+			ExpiresAt:             h.expires.UTC(),
+			TaskID:                st.matchedRun.TaskID,
+			Source:                h.source,
+			AppName:               appName,
+			BundleID:              snap.bundleID,
+			AllowBlindKeyboard:    true,
+			OriginatedFromObserve: true,
+		},
+	})
+}
+
+func (b *takeoverBridge) upgradeAgentBrowserFromObserve(w http.ResponseWriter, r *http.Request, drainCtx context.Context, st observeTakeoverUpgradeState) {
+	op := st.op
+	snap := st.snap
+	observedURL, _ := op.pages.current()
+	returnedID, returnedOrigin := op.pages.returnedTarget()
+	pinOrigin := takeoverOrigin(observedURL)
+	reusingReturned := false
+	if pinOrigin == "" && returnedID != "" && takeoverOrigin(returnedOrigin) != "" {
+		pinOrigin = takeoverOrigin(returnedOrigin)
+		reusingReturned = true
+	}
+	if pinOrigin == "" {
+		st.rollbackPause()
+		writeTakeoverBridgeResponse(w, http.StatusConflict, newTakeoverConflictErr("AGENT_ACTION_IN_FLIGHT", "Browser page is not ready for takeover"))
+		return
+	}
+	op.viewportTakeoverBusy.Store(true)
+	var p *takeoverPage
+	var pinErr error
+	if op.manager.pinTakeoverPageFn != nil {
+		if reusingReturned {
+			p, pinErr = op.manager.pinTakeoverPageFn(drainCtx, op, returnedOrigin)
+		} else {
+			p, pinErr = op.manager.pinTakeoverPageFn(drainCtx, op, observedURL)
+		}
+	} else if reusingReturned {
+		p, pinErr = op.pinReturnedTakeoverPage(drainCtx, returnedID, returnedOrigin)
+	} else {
+		p, pinErr = op.pinTakeoverPage(drainCtx, observedURL)
+	}
+	if pinErr != nil {
+		op.viewportTakeoverBusy.Store(false)
+		st.rollbackPause()
+		if errors.Is(pinErr, context.DeadlineExceeded) || drainCtx.Err() != nil {
+			writeTakeoverBridgeResponse(w, http.StatusConflict, newTakeoverConflictErr("AGENT_ACTION_IN_FLIGHT", "Current step is still finishing; try again shortly"))
+			return
+		}
+		writeTakeoverBridgeResponse(w, http.StatusGone, newTakeoverGoneErr("BROWSER_TAKEOVER_GONE", "This page is no longer available"))
+		return
+	}
+	claimCtx, claimCancel := context.WithTimeout(r.Context(), 5*time.Second)
+	vpErr := p.setPhoneViewport(claimCtx)
+	claimCancel()
+	if vpErr != nil {
+		p.close()
+		// Preserve returnedTarget whenever Playwright was already dropped or a
+		// prior returned target existed so the Agent must re-observe and
+		// subsequent observe-paused takeover upgrades remain possible.
+		if !reusingReturned && op.pages.currentTargetID() != "" {
+			op.pages.clearReturnedTarget()
+		}
+		if op.nativeProxy != nil {
+			op.nativeProxy.resume()
+		}
+		op.viewportTakeoverBusy.Store(false)
+		st.rollbackPause()
+		writeTakeoverBridgeResponse(w, http.StatusGone, newTakeoverGoneErr("BROWSER_TAKEOVER_GONE", "This page is no longer available"))
+		return
+	}
+
+	appName := snap.appName
+	if appName == "" {
+		appName = "Google Chrome"
+	}
+	bundleID := snap.bundleID
+	if bundleID == "" {
+		bundleID = "com.google.Chrome"
+	}
+	op.pauseGate.SetTakeoverFrozen(true)
+	handoffCtx, handoffCancel := context.WithCancel(st.opCtx)
+	lease := rand.Text()
+	h := &handoff{
+		desktop:               st.lane,
+		hasDesktop:            true,
+		ctx:                   st.opCtx,
+		opCtx:                 handoffCtx,
+		opCancel:              handoffCancel,
+		run:                   st.runKey,
+		id:                    rand.Text(),
+		origin:                p.origin,
+		kind:                  "user_requested",
+		status:                "controlled",
+		expires:               st.expires,
+		done:                  make(chan struct{}),
+		page:                  p,
+		phone:                 st.req.PhoneID,
+		session:               st.req.SessionID,
+		lease:                 lease,
+		last:                  st.now,
+		lastInput:             st.now,
+		sessionID:             snap.sessionID,
+		appName:               appName,
+		bundleID:              bundleID,
+		source:                liveViewportSourceAgentBrowser,
+		originatedFromObserve: true,
+		cleanupFn: func(state string) {
+			p.close()
+			// Never clear returnedTarget here:
+			// - On "returned", nativeBrowserCall must enforce BROWSER_OBSERVE_REQUIRED
+			//   and validate the original tab/origin before allowing clicks or typing.
+			// - On "released" (staying paused), returnedTarget lets observe frames
+			//   keep targeting the tab and lets a second takeover upgrade re-attach
+			//   via pinReturnedTakeoverPage without an active Playwright child.
+			if op.nativeProxy != nil {
+				op.nativeProxy.resume()
+			}
+			op.viewportTakeoverBusy.Store(false)
+			op.pauseGate.SetTakeoverFrozen(false)
+			if state == "returned" {
+				_, _, _ = op.pauseGate.TrySetPaused(false)
+				op.syncWindowSharePaused(false)
+			} else {
+				op.pauseGate.BumpRevision()
+			}
+		},
+	}
+	*st.desktopHeld = false
+	b.mu.Lock()
+	b.current = h
+	b.reserving = false
+	*st.published = true
+	b.notifyLifecycleLocked()
+	b.mu.Unlock()
+	var browserDone <-chan struct{}
+	if op.nativeBrowser != nil {
+		browserDone = op.nativeBrowser.done
+	}
+	*st.activeHeld = false
+	go b.monitorObserveTakeover(st.opCtx, h, browserDone, op.active.Done)
+
+	writeTakeoverBridgeResponse(w, http.StatusOK, liveViewportControlResponse{
+		Paused:                  true,
+		PauseBudgetRemainingSec: durationToRemainingSec(st.rem),
+		Lease:                   lease,
+		Takeover: &liveViewportTakeover{
+			ID:                    h.id,
+			Origin:                h.origin,
+			Kind:                  h.kind,
+			Status:                h.status,
+			ExpiresAt:             h.expires.UTC(),
+			TaskID:                st.matchedRun.TaskID,
+			Source:                h.source,
+			AppName:               appName,
+			BundleID:              bundleID,
+			OriginatedFromObserve: true,
+		},
+	})
+}
+
+func (b *takeoverBridge) monitorObserveTakeover(opCtx context.Context, h *handoff, browserDone <-chan struct{}, onDone func()) {
+	defer func() {
+		if onDone != nil {
+			onDone()
+		}
+	}()
+	_ = b.await(opCtx, h, browserDone)
+	b.mu.Lock()
+	if h.status == "pending" || h.status == "controlled" {
+		b.finishHandoffLocked(h, "released", false)
+	}
+	state := h.status
+	b.mu.Unlock()
+	h.opMu.Lock()
+	h.opMu.Unlock()
+	h.runCleanupOnce(state)
 }
 
 func etagMatches(headerValue, current string) bool {

@@ -442,6 +442,8 @@ func (op *operation) resolveAppTarget(ctx context.Context, tool string, args jso
 			}
 		}
 		return target
+	case "request_takeover":
+		return op.resolveRequestTakeoverTarget(ctx, payload)
 	case "run_actions":
 		return op.resolveRunActionsTarget(ctx, payload)
 	case "run_script":
@@ -701,6 +703,103 @@ func hasNonEmptyField(step map[string]any, keys ...string) bool {
 
 func (op *operation) resolveStepAppTarget(ctx context.Context, step map[string]any) *permission.Desktop {
 	return op.resolveStepAppTargetWithOptions(ctx, step, false)
+}
+
+func (op *operation) resolveRequestTakeoverTarget(ctx context.Context, payload map[string]any) *permission.Desktop {
+	pids := positiveIntFields(payload, "pid")
+	wids := positiveIntFields(payload, "window_id", "windowId")
+	hasExplicitDesktop := len(pids) > 0 || len(wids) > 0 ||
+		hasNonEmptyField(payload, "app", "bundle_id", "bundleId", "target", "scope")
+	if hasExplicitDesktop {
+		resolvedPID := 0
+		if len(pids) > 0 {
+			resolvedPID = pids[0]
+		} else if len(wids) > 0 {
+			if ownerPID, found, err := windowOwnerPID(ctx, wids[0]); err == nil && found && ownerPID > 0 {
+				resolvedPID = ownerPID
+			}
+		}
+		if resolvedPID > 0 && op.manager.isEverydayBrowserPIDForTakeover(ctx, resolvedPID) {
+			return &permission.Desktop{
+				DenyCode:   "COMPUTER_TARGET_EVERYDAY_BROWSER",
+				DenyReason: "COMPUTER_TARGET_EVERYDAY_BROWSER: desktop window takeover cannot target the user's running everyday browser; use browser takeover instead.",
+			}
+		}
+		target := op.resolveStepAppTarget(ctx, payload)
+		if target == nil {
+			if len(pids) > 0 && isProcessMissing(pids[0]) {
+				return &permission.Desktop{
+					DenyCode:   "COMPUTER_WINDOW_NOT_FOUND",
+					DenyReason: fmt.Sprintf("COMPUTER_WINDOW_NOT_FOUND: pid %d is no longer running; call list_windows to rediscover the app.", pids[0]),
+				}
+			}
+			return nil
+		}
+		return target
+	}
+
+	if rawURL, _ := payload["url"].(string); takeoverOrigin(rawURL) != "" {
+		return &permission.Desktop{AppAgnostic: true}
+	}
+
+	snap := op.viewportSnapshot()
+	if snap.source == liveViewportSourceDesktopWindow && snap.pid > 0 && snap.windowID > 0 {
+		if op.manager.isEverydayBrowserPIDForTakeover(ctx, snap.pid) {
+			return &permission.Desktop{
+				DenyCode:   "COMPUTER_TARGET_EVERYDAY_BROWSER",
+				DenyReason: "COMPUTER_TARGET_EVERYDAY_BROWSER: desktop window takeover cannot target the user's running everyday browser; use browser takeover instead.",
+			}
+		}
+		bundleID, appName := snap.bundleID, snap.appName
+		if bundleID == "" {
+			if resolvedBundle, resolvedName, ok := pidAppIdentity(ctx, snap.pid); ok {
+				bundleID, appName = resolvedBundle, resolvedName
+			}
+		}
+		if bundleID != "" {
+			return &permission.Desktop{BundleID: bundleID, App: appName}
+		}
+		return nil
+	}
+	if snap.source == liveViewportSourceAgentBrowser || snap.source == liveViewportSourceUserChrome {
+		return &permission.Desktop{AppAgnostic: true}
+	}
+	if curURL, _ := op.pages.current(); takeoverOrigin(curURL) != "" {
+		return &permission.Desktop{AppAgnostic: true}
+	}
+	if retID, retOrigin := op.pages.returnedTarget(); retID != "" && takeoverOrigin(retOrigin) != "" {
+		return &permission.Desktop{AppAgnostic: true}
+	}
+
+	if op.manager != nil {
+		var trackedPID int
+		var trackedBundle, trackedApp string
+		op.manager.computerUseMu.Lock()
+		for _, w := range op.manager.computerUseWindows[op] {
+			if w.pid > 0 && w.windowID > 0 {
+				trackedPID, trackedBundle, trackedApp = w.pid, w.bundleID, w.appName
+				break
+			}
+		}
+		op.manager.computerUseMu.Unlock()
+		if trackedPID > 0 {
+			if op.manager.isEverydayBrowserPIDForTakeover(ctx, trackedPID) {
+				return &permission.Desktop{
+					DenyCode:   "COMPUTER_TARGET_EVERYDAY_BROWSER",
+					DenyReason: "COMPUTER_TARGET_EVERYDAY_BROWSER: desktop window takeover cannot target the user's running everyday browser; use browser takeover instead.",
+				}
+			}
+			if trackedBundle == "" {
+				if resolvedBundle, resolvedName, ok := pidAppIdentity(ctx, trackedPID); ok {
+					trackedBundle, trackedApp = resolvedBundle, resolvedName
+				}
+			}
+			if trackedBundle != "" {
+				return &permission.Desktop{BundleID: trackedBundle, App: trackedApp}
+			}
+		}
+	}
+	return nil
 }
 
 func (op *operation) resolveStepAppTargetWithOptions(ctx context.Context, step map[string]any, allowAppHints bool) *permission.Desktop {

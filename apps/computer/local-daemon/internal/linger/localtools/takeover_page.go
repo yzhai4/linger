@@ -188,6 +188,83 @@ func (op *operation) pinTakeoverPage(ctx context.Context, reportedURL string) (*
 	return p, nil
 }
 
+// pinReturnedTakeoverPage re-attaches directly to a previously pinned Agent
+// Chrome target (recorded in op.pages.returnedTarget()) after an observe-mode
+// takeover release dropped the Playwright child and cleared op.pages.current(),
+// without requiring an active Playwright session.
+func (op *operation) pinReturnedTakeoverPage(ctx context.Context, targetID, origin string) (*takeoverPage, error) {
+	origin = takeoverOrigin(origin)
+	if targetID == "" || origin == "" || op.live {
+		return nil, errTakeoverPageLost
+	}
+	releaseCalls, err := op.holdBrowserCalls(ctx)
+	if err != nil {
+		return nil, errTakeoverPageLost
+	}
+	_, releaseLane, err := op.manager.holdLane(ctx, browserLane(op.spec.AgentID))
+	if err != nil {
+		releaseCalls()
+		return nil, errTakeoverPageLost
+	}
+	p := &takeoverPage{origin: origin, targetID: targetID, release: func() {
+		releaseLane()
+		releaseCalls()
+	}}
+	success := false
+	pausedProxy := false
+	defer func() {
+		if !success {
+			if pausedProxy && op.nativeProxy != nil {
+				op.nativeProxy.resume()
+			}
+			p.close()
+		}
+	}()
+	op.mu.Lock()
+	ambiguous := op.chromeSites[siteOf(origin)] || op.chromeBlocked == "rate_limited"
+	unknown := op.browserUnknown != nil || op.unknown || op.closing || op.takeoverStopped
+	op.mu.Unlock()
+	if ambiguous || unknown || op.userChromeSession != nil || op.nativeBrowser == nil {
+		return nil, errTakeoverPageLost
+	}
+	if op.nativeProxy != nil {
+		if !op.nativeProxy.pause() {
+			return nil, errTakeoverPageLost
+		}
+		pausedProxy = true
+	}
+	journal, err := op.manager.namedJournal(browserLane(op.spec.AgentID))
+	if err != nil || journal.blocked() || op.manager.journal.blocksFocus() {
+		return nil, errTakeoverPageLost
+	}
+	select {
+	case <-op.nativeBrowser.done:
+		return nil, errTakeoverPageLost
+	default:
+	}
+	releaseObserve, err := op.acquireViewportCaptureSlot(ctx)
+	if err != nil {
+		return nil, errTakeoverPageLost
+	}
+	defer releaseObserve()
+	if err := p.connect(ctx, op.nativeBrowser); err != nil {
+		return nil, err
+	}
+	p.wsEndpoint = op.nativeBrowser.webSocketEndpoint
+	var attached struct{ SessionID string }
+	if p.call(ctx, "Target.attachToTarget", map[string]any{"targetId": p.targetID, "flatten": true}, &attached) != nil || attached.SessionID == "" {
+		return nil, errTakeoverPageLost
+	}
+	p.sessionID = attached.SessionID
+	if p.call(ctx, "Page.enable", map[string]bool{"enableFileChooserOpenedEvent": true}, nil) != nil ||
+		p.validate(ctx) != nil {
+		return nil, errTakeoverPageLost
+	}
+	op.pages.setReturnedTarget(p.targetID, p.origin)
+	success = true
+	return p, nil
+}
+
 // captureCover takes one read-only static JPEG screenshot of the pinned page
 // over an isolated ephemeral CDP WebSocket before setPhoneViewport resizes it,
 // so a slow read timeout or oversized frame on cover capture can never poison
@@ -250,6 +327,12 @@ func (p *browserPages) setReturnedTarget(id, origin string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.returnedID, p.returnedOrigin = id, origin
+}
+
+func (p *browserPages) clearReturnedTarget() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.returnedID, p.returnedOrigin = "", ""
 }
 
 func (p *browserPages) forgetBeforeReturn() {
@@ -894,7 +977,7 @@ func (p *takeoverPage) dispatchInput(ctx context.Context, action string, x, y, t
 	if err != nil {
 		return "", false, err
 	}
-	keyInput := action == "text" || action == "backspace" || action == "enter"
+	keyInput := action == "text" || action == "backspace" || action == "enter" || action == "escape"
 	if keyInput {
 		if !v.sameKeyViewport(seen) {
 			return "", false, errTakeoverStale
@@ -902,7 +985,7 @@ func (p *takeoverPage) dispatchInput(ctx context.Context, action string, x, y, t
 	} else if seenKeyOnly || v != seen {
 		return "", false, errTakeoverStale
 	}
-	if keyInput {
+	if keyInput && action != "escape" {
 		current, err := p.currentFocus(ctx, v.loader)
 		if err != nil {
 			return "", false, err
@@ -942,10 +1025,12 @@ func (p *takeoverPage) dispatchInput(ctx context.Context, action string, x, y, t
 		if err := p.call(ctx, "Input.insertText", map[string]any{"text": text}, nil); err != nil {
 			return "", false, err
 		}
-	case "enter", "backspace":
+	case "enter", "backspace", "escape":
 		key, code := "Enter", 13
 		if action == "backspace" {
 			key, code = "Backspace", 8
+		} else if action == "escape" {
+			key, code = "Escape", 27
 		}
 		params := map[string]any{"type": "keyDown", "key": key, "code": key, "windowsVirtualKeyCode": code}
 		if action == "enter" {
@@ -958,6 +1043,9 @@ func (p *takeoverPage) dispatchInput(ctx context.Context, action string, x, y, t
 		params["type"] = "keyUp"
 		if err := p.call(ctx, "Input.dispatchKeyEvent", params, nil); err != nil {
 			return "", false, err
+		}
+		if action == "escape" {
+			return "", false, nil
 		}
 	case "scroll":
 		return "", false, p.call(ctx, "Input.dispatchMouseEvent", map[string]any{"type": "mouseWheel", "x": x, "y": y, "deltaX": x - toX, "deltaY": y - toY}, nil)

@@ -787,11 +787,31 @@
   `POST /live-viewport/control` (`pause`/`resume` wired to
   `op.pauseGate.TrySetPaused` and forwarding `{"paused": bool}` to
   `windowShareWatcher` for compatibility with older desktop PiP helpers;
-  current buttonless `FloatingPIP.setExternalPaused` is a no-op),
+  current buttonless `FloatingPIP.setExternalPaused` is a no-op; plus
+  `action: "takeover"` with optional `forceForeground` for one-step
+  observe-to-takeover upgrade on `agent_browser` and supported native
+  `desktop_window` targets, draining `desktopLane` up to 3 s, freezing the
+  10-minute `pauseGate` budget while controlled, suppressing persistent cards
+  and push alerts via `originatedFromObserve: true`, keeping `op.active`
+  transferred until `monitorObserveTakeover` finishes cleanup, and preserving
+  `returnedTarget` across `agent_browser` `return` and paused `release`/re-upgrade),
   `POST /browser-takeover/cover` (pre-captured read-only static JPEG cover
-  taken before `setPhoneViewport`), `GET /browser-takeover/lifecycle[/wait]`,
-  and `POST /browser-takeover/decision-settle` (plus lease-less `return`/
-  `cancel` while `pending`). `Manager.pauseGateEnabled()` enables `pauseGate`
+  taken before `setPhoneViewport` or without stealing desktop focus),
+  `GET /browser-takeover/lifecycle[/wait]`,
+  and `POST /browser-takeover/decision-settle` (keeping persistent cards
+  `pending` on 409 conflicts such as `DESKTOP_LOCKED`, plus lease-less `return`/
+  `cancel` while `pending`). `request_takeover` (`kind: "user_requested"` plus
+  existing blocker reasons) supports both Agent Chrome and native desktop
+  windows (`takeover_desktop.go`, `takeover_commands.go`, `takeover_lifecycle.go`),
+  resolves explicit `(pid, window_id)` targets through `resolveAppTarget` so
+  macOS `ProtectedMacAppBundleIDs` and per-app grants apply, and excludes both
+  tracked shared browsers and running everyday Chrome (`isEverydayBrowserPIDForTakeover`).
+  Desktop window takeover enforces four security/usability gates (`DESKTOP_LOCKED`,
+  `ACCESSIBILITY_PERMISSION_REQUIRED`, `DESKTOP_USER_ACTIVE` unless
+  `forceForeground`, and `WINDOW_NOT_FRONT`/`SECURE_INPUT_BLOCKED`/
+  `SYSTEM_PROMPT_BLOCKED`/`ELEVATED_WINDOW_BLOCKED`), supports `escape` and
+  `refocus`, and emits structured 409A/409B/410 bridge errors (`linger-computer-daemon capabilities`
+  exposes host takeover capabilities cleanly via CLI). `Manager.pauseGateEnabled()` enables `pauseGate`
   on macOS, Windows, and Linux whenever the mobile `takeover` bridge is active
   (and on macOS when desktop `PiP` is enabled), `nativeBrowserCall` and
   `linuxComputerCall` honor `op.pauseGate.Wait(ctx)` before acquiring locks or
