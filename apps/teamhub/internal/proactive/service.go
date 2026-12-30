@@ -31,6 +31,7 @@ func StoredGuideline(pool *pgxpool.Pool) GuidelineSource {
 }
 
 type Service struct {
+	recue     *ReCue
 	pool      *pgxpool.Pool
 	judge     EventJudge
 	guideline GuidelineSource

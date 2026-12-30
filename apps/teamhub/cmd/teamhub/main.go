@@ -17,6 +17,7 @@ func main() {
 	// browser verification also uses the flag to reach its disposable test
 	// adapter.
 	composioBaseURL := flag.String("composio-base-url", "", "Composio-compatible API origin (default TEAMHUB_COMPOSIO_BASE_URL; empty is the Composio API)")
+	recue := flag.Bool("recue", false, "share compatible proactive event prompts")
 	flag.Parse()
 	// Only a flag the caller actually set overrides the environment, and the
 	// edit lands inside config.Load before validation, so an invalid value
@@ -43,7 +44,7 @@ func main() {
 		os.Exit(1) //nolint:gocritic // the process exits; releasing the signal context and timers first is unnecessary
 	}
 	os.Exit(serve(signals, cfg, logger, func(ctx context.Context) (shutdownApplication, error) {
-		application, err := app.New(ctx, cfg, app.Deps{})
+		application, err := app.New(ctx, cfg, app.Deps{ReCue: *recue})
 		if err != nil {
 			return nil, err
 		}

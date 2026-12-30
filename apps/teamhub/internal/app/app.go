@@ -266,6 +266,7 @@ type Deps struct {
 	WebSearch           websearch.Endpoints
 	PersonalProfile     personalprofile.Generator
 	PersonalInsight     personalinsight.Generator
+	ReCue               bool
 	ProactiveEventJudge proactive.EventJudge
 	PermissionJudge     permissionreview.Judge
 	// RealtimeBroker lets a test watch committed-event wakes.
@@ -663,6 +664,9 @@ func (a *App) registerProactive(cfg config.Config, deps Deps) error {
 		eventJudge = proactive.AgentEventJudge(gateway.JudgeProactiveEvent)
 	}
 	a.proactive = proactive.New(a.pool, eventJudge, nil)
+	if deps.ReCue {
+		a.proactive = a.proactive.WithReCue(proactive.ReCue{})
+	}
 	return nil
 }
 

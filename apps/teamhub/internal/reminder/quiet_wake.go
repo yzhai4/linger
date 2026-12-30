@@ -50,6 +50,8 @@ const (
 
 // Wake is one queued proactive wake.
 type Wake struct {
+	// ReCueHeaderBytes is zero for ordinary, independently delivered wakes.
+	ReCueHeaderBytes int
 	// Source names what queued the wake, one of the Source constants.
 	Source   string
 	TenantID string
@@ -108,7 +110,7 @@ func EnqueueTx(ctx context.Context, tx pgx.Tx, wake Wake) error {
 		firedRoutineID = pgtype.Text{String: wake.FiredRoutine.ID, Valid: true}
 		firedRoutineInstruction = pgtype.Text{String: wake.FiredRoutine.Instruction, Valid: true}
 	}
-	grant, err := json.Marshal(wake.Grant)
+	grant, err := wakeGrant(wake)
 	if err != nil {
 		return err
 	}
@@ -279,10 +281,12 @@ func Deliver(ctx context.Context, pool *pgxpool.Pool, wakeID string, now time.Ti
 		}
 		ready = append(ready, item)
 	}
-	for _, item := range ready {
-		if err := deliverOne(ctx, queries, item); err != nil {
+	for len(ready) > 0 {
+		body, n := shareEvidence(ready)
+		if err := deliverOne(ctx, queries, ready[:n], body); err != nil {
 			return 0, err
 		}
+		ready = ready[n:]
 	}
 	if err := queries.DeleteOldDeliveredWakes(ctx, wake.RoomID); err != nil {
 		return 0, err
@@ -392,7 +396,8 @@ func Wait(lastConversation pgtype.Timestamptz, now time.Time, quiet time.Duratio
 	return max(0, lastConversation.Time.Add(quiet).Sub(now))
 }
 
-func deliverOne(ctx context.Context, queries *store.Queries, wake store.ProactivePendingWake) error {
+func deliverOne(ctx context.Context, queries *store.Queries, wakes []store.ProactivePendingWake, body string) error {
+	wake := wakes[0]
 	author, err := queries.GetActor(ctx, store.GetActorParams{ID: wake.AuthorActorID, TenantID: wake.TenantID})
 	if err != nil {
 		return err
@@ -403,7 +408,7 @@ func deliverOne(ctx context.Context, queries *store.Queries, wake store.Proactiv
 	}
 	content, err := messagecreation.Normalize([]messagecreation.Segment{
 		{Type: "reference", Content: "@" + agent.DisplayName, Target: agent.ID, TargetType: "agent"},
-		{Type: "text", Content: " " + wake.Body},
+		{Type: "text", Content: " " + body},
 	})
 	if err != nil {
 		return err
@@ -418,7 +423,12 @@ func deliverOne(ctx context.Context, queries *store.Queries, wake store.Proactiv
 	if err != nil {
 		return err
 	}
-	return queries.MarkWakeDelivered(ctx, store.MarkWakeDeliveredParams{ID: wake.ID, MessageID: created.Message.ID, Body: wake.Body, PlanItemIds: wake.PlanItemIds})
+	for _, source := range wakes {
+		if err := queries.MarkWakeDelivered(ctx, store.MarkWakeDeliveredParams{ID: source.ID, MessageID: created.Message.ID, Body: source.Body, PlanItemIds: source.PlanItemIds}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func newID() string {

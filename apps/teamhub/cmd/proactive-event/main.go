@@ -25,6 +25,9 @@ import (
 
 func main() {
 	var event proactive.Event
+	enabled := flag.Bool("recue", false, "share repeated event instructions within one delivery")
+	scope := flag.String("recue-only-kind", "", "explicit event kind restriction, requires --recue-version")
+	version := flag.Int("recue-version", 0, "guideline version authorizing the restriction")
 	connectionID := flag.String("connection", "", "external connection granted to the Human's AnotherMe (required)")
 	flag.StringVar(&event.TenantID, "tenant", "", "tenant ID of the Human (required)")
 	flag.StringVar(&event.OwnerActorID, "actor", "", "Human actor ID (required)")
@@ -87,7 +90,11 @@ func main() {
 		fail(err)
 	}
 	// The wake is queued; the running server delivers it once the Room is quiet.
-	outcome, err := proactive.New(pool, proactive.AgentEventJudge(gateway.JudgeProactiveEvent), nil).HandleEvent(ctx, event)
+	service := proactive.New(pool, proactive.AgentEventJudge(gateway.JudgeProactiveEvent), nil)
+	if *enabled {
+		service = service.WithReCue(proactive.ReCue{OnlyKind: *scope, Version: *version})
+	}
+	outcome, err := service.HandleEvent(ctx, event)
 	if err != nil {
 		fail(err)
 	}

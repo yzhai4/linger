@@ -11,6 +11,11 @@ or "not at this hour", it learns from that each night, and once you name the
 kind of thing, it handles that kind your way from then on. Your rules stay on
 your machine, with the rest of your memory.
 
+## Optional event processing in this fork
+
+[ReCue](recue.md) shares repeated instructions in eligible event batches.
+The default settings keep the upstream behavior.
+
 ## Decision
 
 Another Me judges each window or event in a run of its own, with the general

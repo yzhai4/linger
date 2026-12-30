@@ -161,6 +161,15 @@ func (s *Service) HandleEvent(ctx context.Context, event Event) (Outcome, error)
 	if err != nil {
 		return Outcome{}, err
 	}
+	if s.recue.excludes(event, guideline.Version, now) {
+		if out, err := s.archive(ctx, owner, event, candidate); err != nil || out.Skipped != "" {
+			return out, err
+		}
+		guideline, err = s.guideline(ctx, owner)
+		if err != nil {
+			return Outcome{}, err
+		}
+	}
 	request := EventJudgeRequest{
 		Specific: guideline.Specific, OpenItems: []OpenItem{},
 		SummaryRunes: utf8.RuneCountInString(candidate.Content),
@@ -186,7 +195,12 @@ func (s *Service) HandleEvent(ctx context.Context, event Event) (Outcome, error)
 	}
 	wokenEvent := event
 	wokenEvent.Urgent = urgent
-	err = s.wake(ctx, owner, candidate, eventText(instructions+"\n"+reminder.Prompt(reminder.Arranging, nil), wokenEvent, accountLabel, now), !gated, event.Grant, deliverAt, urgent)
+	header := instructions + "\n" + reminder.Prompt(reminder.Arranging, nil)
+	boundary := 0
+	if s.recue != nil {
+		boundary = len(header)
+	}
+	err = s.wake(ctx, owner, candidate, eventText(header, wokenEvent, accountLabel, now), !gated, event.Grant, deliverAt, urgent, boundary)
 	if errors.Is(err, reminder.ErrGrantRevoked) {
 		outcome.Skipped = "authorization_revoked"
 		return outcome, nil
@@ -236,7 +250,7 @@ func eventQuietGate(event Event, now time.Time) (*time.Time, bool, bool) {
 // wake queues a hidden message for the Human's AnotherMe in their direct Room,
 // spoken by the Human so it is not ignored as AnotherMe's own, and records the
 // day's judgment of the event; reminded marks whether the wake may remind.
-func (s *Service) wake(ctx context.Context, owner Owner, candidate Candidate, body string, reminded bool, grant *reminder.GrantReference, deliverAt *time.Time, urgent bool) error {
+func (s *Service) wake(ctx context.Context, owner Owner, candidate Candidate, body string, reminded bool, grant *reminder.GrantReference, deliverAt *time.Time, urgent bool, boundary int) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -267,7 +281,7 @@ func (s *Service) wake(ctx context.Context, owner Owner, candidate Candidate, bo
 		return err
 	}
 	if err := reminder.EnqueueTx(ctx, tx, reminder.Wake{
-		Grant: grant, Source: reminder.SourceEvent, TenantID: owner.TenantID, RoomID: chat.RoomID.String, Author: human, Agent: agent, Body: body, DeliverAt: deliverAt, Urgent: urgent,
+		ReCueHeaderBytes: boundary, Grant: grant, Source: reminder.SourceEvent, TenantID: owner.TenantID, RoomID: chat.RoomID.String, Author: human, Agent: agent, Body: body, DeliverAt: deliverAt, Urgent: urgent,
 	}); err != nil {
 		return err
 	}
