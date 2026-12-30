@@ -5,6 +5,7 @@ package localtools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -938,4 +939,178 @@ done
 	if strings.Contains(string(raw), `"stop_task"`) {
 		t.Fatalf("ensureCua replacement on shared watcher must not emit stop_task:\n%s", string(raw))
 	}
+}
+
+func TestWindowShareCaptureFrameAndSetPaused(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "commands.log")
+	scriptPath := filepath.Join(t.TempDir(), "fake-capture.sh")
+	script := `#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "` + logPath + `"
+  case "$line" in
+    *'"capture_frame"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+      printf '{"frame_result":{"id":"%s","width":320,"height":200,"jpeg_base64":"AQID"}}\n' "$id"
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	watcher := newWindowShareWatcher(scriptPath, nil)
+	defer watcher.close()
+
+	origReady := darwinCaptureDesktopReady
+	darwinCaptureDesktopReady = func() error { return nil }
+	t.Cleanup(func() { darwinCaptureDesktopReady = origReady })
+
+	data, w, h, err := watcher.captureFrame(context.Background(), 777, 4242, "", 960, 70)
+	if err != nil {
+		t.Fatalf("captureFrame: %v", err)
+	}
+	if w != 320 || h != 200 || len(data) != 3 || data[0] != 1 || data[1] != 2 || data[2] != 3 {
+		t.Fatalf("unexpected frame result: (%dx%d, %v)", w, h, data)
+	}
+	watcher.setPaused(true)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if raw, readErr := os.ReadFile(logPath); readErr == nil && strings.Contains(string(raw), `"paused":true`) {
+			if !strings.Contains(string(raw), `"pid":4242`) {
+				t.Fatalf("expected pid=4242 in capture_frame payload:\n%s", string(raw))
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	raw, _ := os.ReadFile(logPath)
+	t.Fatalf("expected paused command in log:\n%s", string(raw))
+}
+
+func TestWindowShareCaptureFrameGuardsLockAndConcurrency(t *testing.T) {
+	origReady := darwinCaptureDesktopReady
+	t.Cleanup(func() { darwinCaptureDesktopReady = origReady })
+
+	t.Run("locked desktop before dispatch sends no helper command", func(t *testing.T) {
+		logPath := filepath.Join(t.TempDir(), "commands.log")
+		scriptPath := filepath.Join(t.TempDir(), "fake-capture-lock.sh")
+		script := "#!/bin/sh\nwhile IFS= read -r line; do printf '%s\\n' \"$line\" >> \"" + logPath + "\"; done\n"
+		if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		darwinCaptureDesktopReady = func() error { return errDesktopLocked }
+		watcher := newWindowShareWatcher(scriptPath, nil)
+		defer watcher.close()
+
+		if _, _, _, err := watcher.captureFrame(context.Background(), 777, 4242, "", 960, 70); !errors.Is(err, errDesktopLocked) {
+			t.Fatalf("captureFrame while locked = %v, want errDesktopLocked", err)
+		}
+		if _, err := os.Stat(logPath); err == nil {
+			t.Fatalf("locked capture should not dispatch to helper")
+		}
+	})
+
+	t.Run("screen locking mid-capture suppresses pixel delivery", func(t *testing.T) {
+		scriptPath := filepath.Join(t.TempDir(), "fake-capture-midlock.sh")
+		script := `#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"capture_frame"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+      printf '{"frame_result":{"id":"%s","width":320,"height":200,"jpeg_base64":"AQID"}}\n' "$id"
+      ;;
+  esac
+done
+`
+		if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		var calls atomic.Int32
+		darwinCaptureDesktopReady = func() error {
+			// Allow pre-semaphore and post-semaphore checks, then lock before pixels return.
+			if calls.Add(1) >= 3 {
+				return errDesktopLocked
+			}
+			return nil
+		}
+		watcher := newWindowShareWatcher(scriptPath, nil)
+		defer watcher.close()
+
+		raw, _, _, err := watcher.captureFrame(context.Background(), 777, 4242, "", 960, 70)
+		if !errors.Is(err, errDesktopLocked) || len(raw) != 0 {
+			t.Fatalf("mid-capture lock = (len=%d, err=%v), want (0, errDesktopLocked)", len(raw), err)
+		}
+	})
+
+	t.Run("canceled capture holds semaphore until helper replies", func(t *testing.T) {
+		gateDir := t.TempDir()
+		releaseFile := filepath.Join(gateDir, "release")
+		logPath := filepath.Join(gateDir, "commands.log")
+		scriptPath := filepath.Join(gateDir, "fake-capture-slow.sh")
+		script := `#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "` + logPath + `"
+  case "$line" in
+    *'"capture_frame"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+      (
+        while [ ! -f "` + releaseFile + `" ]; do sleep 0.02; done
+        printf '{"frame_result":{"id":"%s","width":320,"height":200,"jpeg_base64":"AQID"}}\n' "$id"
+      ) &
+      ;;
+  esac
+done
+wait
+`
+		if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		darwinCaptureDesktopReady = func() error { return nil }
+		watcher := newWindowShareWatcher(scriptPath, nil)
+		defer watcher.close()
+
+		// Fill both concurrency slots and cancel both caller contexts while helper is still blocked.
+		ctx1, cancel1 := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		defer cancel1()
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		defer cancel2()
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _, _, _ = watcher.captureFrame(ctx1, 701, 4242, "", 960, 70)
+		}()
+		go func() {
+			defer wg.Done()
+			_, _, _, _ = watcher.captureFrame(ctx2, 702, 4242, "", 960, 70)
+		}()
+		wg.Wait()
+
+		// Wait until helper has received the 2 in-flight requests.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if raw, err := os.ReadFile(logPath); err == nil && strings.Count(string(raw), `"capture_frame"`) >= 2 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		// A 3rd capture MUST fail with DeadlineExceeded while the 2 helper tasks remain in flight.
+		ctx3, cancel3 := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel3()
+		if _, _, _, err := watcher.captureFrame(ctx3, 703, 4242, "", 960, 70); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("3rd capture while 2 helper tasks in flight = %v, want DeadlineExceeded", err)
+		}
+
+		// Release the helper replies; once they finish, the semaphore frees and a new capture succeeds.
+		if err := os.WriteFile(releaseFile, []byte("go\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ctx4, cancel4 := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel4()
+		data, w, h, err := watcher.captureFrame(ctx4, 704, 4242, "", 960, 70)
+		if err != nil || w != 320 || h != 200 || len(data) != 3 {
+			t.Fatalf("capture after helper reply = (len=%d, %dx%d, err=%v), want 3 bytes 320x200", len(data), w, h, err)
+		}
+	})
 }

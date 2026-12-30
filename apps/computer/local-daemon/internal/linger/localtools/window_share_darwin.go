@@ -5,7 +5,10 @@ package localtools
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -15,6 +18,13 @@ import (
 	"strings"
 	"sync"
 )
+
+type windowShareFrameResult struct {
+	jpeg   []byte
+	width  int
+	height int
+	err    error
+}
 
 type windowShareStoppedEvent struct {
 	TaskID        string
@@ -52,9 +62,13 @@ type windowShareWatcher struct {
 	watched        map[uint32]watchedWindow
 	watchedByTask  map[string]map[uint32]watchedWindow
 	lastTaskWindow map[string]uint32
+	pendingFrames  map[string]chan windowShareFrameResult
+	captureSem     chan struct{}
 	closed         bool
 	startFailed    bool
 }
+
+var darwinCaptureDesktopReady = desktopReady
 
 func newWindowShareWatcher(helperPath string, onStopped func(windowShareStoppedEvent)) *windowShareWatcher {
 	if helperPath == "" {
@@ -66,6 +80,143 @@ func newWindowShareWatcher(helperPath string, onStopped func(windowShareStoppedE
 		watched:        map[uint32]watchedWindow{},
 		watchedByTask:  map[string]map[uint32]watchedWindow{},
 		lastTaskWindow: map[string]uint32{},
+		pendingFrames:  map[string]chan windowShareFrameResult{},
+		captureSem:     make(chan struct{}, 2),
+	}
+}
+
+func (w *windowShareWatcher) setPaused(paused bool) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed || w.stdin == nil {
+		return
+	}
+	w.sendLocked(map[string]any{"paused": paused})
+}
+
+func (w *windowShareWatcher) canCaptureFrame() bool {
+	if w == nil {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return !w.closed && !w.startFailed && w.helperPath != ""
+}
+
+func (w *windowShareWatcher) captureFrame(ctx context.Context, windowID uint32, pid int, bundleID string, maxWidth, quality int) ([]byte, int, int, error) {
+	if w == nil || (windowID == 0 && strings.TrimSpace(bundleID) == "") {
+		return nil, 0, 0, errors.New("window capture target is unavailable")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, 0, err
+	}
+	if err := darwinCaptureDesktopReady(); err != nil {
+		return nil, 0, 0, err
+	}
+	w.mu.Lock()
+	if w.closed || w.startFailed || w.helperPath == "" {
+		w.mu.Unlock()
+		return nil, 0, 0, errors.New("window capture helper is unavailable")
+	}
+	if w.captureSem == nil {
+		w.captureSem = make(chan struct{}, 2)
+	}
+	sem := w.captureSem
+	w.mu.Unlock()
+
+	select {
+	case sem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, 0, 0, ctx.Err()
+	}
+
+	// Recheck screen lock readiness after acquiring the concurrency slot in
+	// case macOS locked while waiting behind active captures.
+	if err := darwinCaptureDesktopReady(); err != nil {
+		<-sem
+		return nil, 0, 0, err
+	}
+
+	reqID := rand.Text()
+	resCh := make(chan windowShareFrameResult, 1)
+	w.mu.Lock()
+	if w.closed || w.startFailed || w.helperPath == "" {
+		w.mu.Unlock()
+		<-sem
+		return nil, 0, 0, errors.New("window capture helper is unavailable")
+	}
+	if w.cmd == nil && !w.startLocked() {
+		w.mu.Unlock()
+		<-sem
+		return nil, 0, 0, errors.New("window capture helper failed to start")
+	}
+	if w.pendingFrames == nil {
+		w.pendingFrames = map[string]chan windowShareFrameResult{}
+	}
+	w.pendingFrames[reqID] = resCh
+	done := w.done
+	payload := map[string]any{
+		"id":        reqID,
+		"max_width": maxWidth,
+		"quality":   quality,
+	}
+	if windowID > 0 {
+		payload["window_id"] = windowID
+	}
+	if pid > 0 {
+		payload["pid"] = pid
+	}
+	if trimmed := strings.TrimSpace(bundleID); trimmed != "" {
+		payload["bundle_id"] = trimmed
+	}
+	ok := w.sendLocked(map[string]any{"capture_frame": payload})
+	if !ok {
+		delete(w.pendingFrames, reqID)
+		w.mu.Unlock()
+		<-sem
+		return nil, 0, 0, errors.New("window capture helper write failed")
+	}
+	w.mu.Unlock()
+
+	// Hold the concurrency slot until the helper actually replies or exits so
+	// canceled HTTP polls cannot stack unbounded ScreenCaptureKit tasks.
+	outCh := make(chan windowShareFrameResult, 1)
+	go func() {
+		defer func() { <-sem }()
+		select {
+		case res := <-resCh:
+			outCh <- res
+		case <-done:
+			outCh <- windowShareFrameResult{err: errors.New("window capture helper exited")}
+		}
+	}()
+
+	select {
+	case res := <-outCh:
+		if res.err != nil {
+			return nil, 0, 0, res.err
+		}
+		// Recheck screen lock before releasing pixels in case macOS locked
+		// while SCScreenshotManager was capturing.
+		if err := darwinCaptureDesktopReady(); err != nil {
+			return nil, 0, 0, err
+		}
+		return res.jpeg, res.width, res.height, nil
+	case <-ctx.Done():
+		return nil, 0, 0, ctx.Err()
+	}
+}
+
+func (w *windowShareWatcher) failPendingFramesLocked(err error) {
+	for id, ch := range w.pendingFrames {
+		select {
+		case ch <- windowShareFrameResult{err: err}:
+		default:
+		}
+		delete(w.pendingFrames, id)
 	}
 }
 
@@ -430,6 +581,7 @@ func (w *windowShareWatcher) close() {
 	clear(w.watched)
 	clear(w.watchedByTask)
 	clear(w.lastTaskWindow)
+	w.failPendingFramesLocked(errors.New("window capture helper closed"))
 	w.mu.Unlock()
 	if unpauseCB != nil {
 		unpauseCB(false)
@@ -495,6 +647,7 @@ func (w *windowShareWatcher) sendLocked(msg map[string]any) bool {
 func (w *windowShareWatcher) readLoop(stdout io.Reader, cmd *exec.Cmd, done chan struct{}) {
 	defer close(done)
 	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	for scanner.Scan() {
 		var event struct {
 			TaskID        string `json:"task_id"`
@@ -504,8 +657,40 @@ func (w *windowShareWatcher) readLoop(stdout io.Reader, cmd *exec.Cmd, done chan
 			BundleID      string `json:"bundle_id"`
 			PauseToggled  bool   `json:"pause_toggled"`
 			Paused        bool   `json:"paused"`
+			FrameResult   *struct {
+				ID         string `json:"id"`
+				Width      int    `json:"width"`
+				Height     int    `json:"height"`
+				JPEGBase64 string `json:"jpeg_base64"`
+				Error      string `json:"error"`
+			} `json:"frame_result"`
 		}
 		if json.Unmarshal(scanner.Bytes(), &event) != nil {
+			continue
+		}
+		if event.FrameResult != nil && event.FrameResult.ID != "" {
+			var res windowShareFrameResult
+			if event.FrameResult.Error != "" {
+				res.err = errors.New(event.FrameResult.Error)
+			} else if event.FrameResult.JPEGBase64 == "" || event.FrameResult.Width < 1 || event.FrameResult.Height < 1 {
+				res.err = errors.New("invalid captured frame")
+			} else if decoded, err := base64.StdEncoding.DecodeString(event.FrameResult.JPEGBase64); err != nil {
+				res.err = err
+			} else {
+				res.jpeg = decoded
+				res.width = event.FrameResult.Width
+				res.height = event.FrameResult.Height
+			}
+			w.mu.Lock()
+			ch := w.pendingFrames[event.FrameResult.ID]
+			delete(w.pendingFrames, event.FrameResult.ID)
+			w.mu.Unlock()
+			if ch != nil {
+				select {
+				case ch <- res:
+				default:
+				}
+			}
 			continue
 		}
 		if event.PauseToggled {
@@ -573,6 +758,18 @@ func (w *windowShareWatcher) readLoop(stdout io.Reader, cmd *exec.Cmd, done chan
 			unpauseCB(false)
 		}
 	}
+	if scanErr := scanner.Err(); scanErr != nil {
+		slog.Warn("computer.window_share.read_failed", "error", scanErr)
+		w.mu.Lock()
+		if w.cmd == cmd && w.stdin != nil {
+			_ = w.stdin.Close()
+			w.stdin = nil
+		}
+		w.mu.Unlock()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+	}
 	_ = cmd.Wait()
 	w.mu.Lock()
 	var orphaned []watchedWindow
@@ -592,6 +789,7 @@ func (w *windowShareWatcher) readLoop(stdout io.Reader, cmd *exec.Cmd, done chan
 		clear(w.watched)
 		clear(w.watchedByTask)
 		clear(w.lastTaskWindow)
+		w.failPendingFramesLocked(errors.New("window capture helper exited"))
 	}
 	w.mu.Unlock()
 	if cb != nil {
