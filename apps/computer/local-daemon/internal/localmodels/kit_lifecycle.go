@@ -154,6 +154,7 @@ func (l *Library) restoreManaged(ctx context.Context, tool *Tool, gen uint64, op
 				}
 				req.Selector, req.Fallback = "", ""
 				req.Busy = append(req.Busy, model)
+				err = nil
 			}
 		}
 		// Failed rows do not trigger job polling. Re-read status while Kit
@@ -217,7 +218,7 @@ func (intent *weightRestoreIntent) matchesSelection(dir string) bool {
 	if selector := intent.request.Selector; selector != "" {
 		return source.UsesLocalKit() && sameLocalPiModel(source.RuntimeModel, selector)
 	}
-	return source == nil && readSavedPlanModelID(dir) == intent.model
+	return (source == nil || (source.UsesLocalKit() && NormalizeLocalPiModel(source.RuntimeModel) == "")) && readSavedPlanModelID(dir) == intent.model
 }
 
 // Kit preserves a queued model while its switch owns admission. A newer

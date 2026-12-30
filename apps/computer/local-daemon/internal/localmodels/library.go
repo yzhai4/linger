@@ -2180,12 +2180,12 @@ func (l *Library) runAction(ctx context.Context, action Action, deadline time.Ti
 		// Publish the refreshed snapshot before answering a successful action so
 		// the gateway receives the updated state ahead of the reply.
 		if refusal == nil {
-			if pending != "" {
+			if action.Name == ActionRemove && l.weights != nil {
 				// A successful Kit removal proves the deployment is gone.
 				// Missing rows and receipt lookups alone cannot do this.
 				w := l.weights
 				w.mu.Lock()
-				if w.grants[action.Model].CommitID == pending {
+				if cur, ok := w.grants[action.Model]; ok && (cur.CommitID == "" || cur.CommitID == pending) {
 					if err := w.saveLocked(action.Model, weightGrant{}); err != nil {
 						slog.Warn("local_models.weight_removal_save_failed", "model", action.Model, "error", err)
 					}

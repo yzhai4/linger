@@ -1725,3 +1725,168 @@ func TestWeightUpdateOwnerStartWithMissingReceipt(t *testing.T) {
 		})
 	}
 }
+
+func (s *weightServer) set(status []byte, response string, onJob func(http.ResponseWriter, *http.Request) bool) {
+	s.mu.Lock()
+	s.status, s.response, s.onJob = status, response, onJob
+	s.mu.Unlock()
+}
+
+func TestWeightUpdateSupersededUnconfirmedCommitRestoresQueuedSibling(t *testing.T) {
+	commitID := strings.Repeat("e", 32)
+	for _, scene := range []string{"stop", "change selection", "canceled"} {
+		t.Run(scene, func(t *testing.T) {
+			s := newWeightServer(t)
+			s.status = stagedWeights(t, "idle")
+			l := s.managedLibrary(t)
+			tool := l.currentTool()
+			_ = os.WriteFile(PlanFile(tool.StateDirectory), fmt.Appendf(nil, `{"model_id":%q}`, weightModelID), 0600)
+			_ = WriteResumeLocalModels(tool.StateDirectory, []string{weightModelID, weightOtherID})
+			_ = l.weights.saveLocked(weightModelID, weightGrant{Revision: weightRevision, CommitID: commitID, Staged: true})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			s.actions = []map[string]any{weightRequest(weightModelID, "apply_staged")}
+			var once atomic.Bool
+			s.onJob = func(w http.ResponseWriter, r *http.Request) bool {
+				if r.Method != http.MethodGet {
+					return false
+				}
+				if r.URL.Path != "/v1/jobs/"+commitID+"/events" {
+					_, _ = fmt.Fprintf(w, `{"data":{"schema":"localmodels.model-lifecycle/v1","result":{"restored":[%q]}}}`+"\n"+`{"exit_code":0}`, weightOtherID)
+					return true
+				}
+				if once.CompareAndSwap(false, true) {
+					if scene == "change selection" {
+						_ = os.WriteFile(PlanFile(tool.StateDirectory), fmt.Appendf(nil, `{"model_id":%q}`, weightOtherID), 0600)
+					} else {
+						l.cancelWeightRestore(t.Context(), weightModelID, time.Now().Add(time.Second))
+						if scene == "canceled" {
+							cancel()
+						}
+					}
+				}
+				w.WriteHeader(http.StatusNotFound)
+				return true
+			}
+			res, err := l.restoreManaged(ctx, tool, l.toolHandle.Generation(), RestoreOptions{}, nil, weightModelID)
+			if scene == "canceled" {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("canceled err = %v", err)
+				}
+				s.expect(t, weightRequest(weightModelID, "apply_staged"))
+				return
+			}
+			if ids, ok := ReadResumeLocalModels(tool.StateDirectory); err != nil || !reflect.DeepEqual(res.Restored, []string{weightOtherID}) || !ok || !reflect.DeepEqual(ids, []string{weightOtherID}) {
+				t.Fatalf("restore=%+v err=%v queue=%v", res, err, ids)
+			}
+			s.expect(t, weightRequest(weightModelID, "apply_staged"), map[string]any{"action": "restore", "busy": []any{weightModelID}})
+		})
+	}
+}
+
+func TestWeightUpdateRemoveClearsNonCommitGrantsAndPreservesNewerCommit(t *testing.T) {
+	prior, newer := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	okEvent := `{"schema":"localmodels.library-event/v1","event":"result","ok":true}`
+	for _, tc := range []struct {
+		name, inject string
+		initial      weightGrant
+	}{
+		{"approved", "", weightGrant{Revision: weightRevision, Approved: true, Limit: 25096552544}},
+		{"failed", "", weightGrant{Revision: weightRevision, Failures: 3}},
+		{"paused verification failed", "", weightGrant{Revision: weightRevision, VerificationFailed: true}},
+		{"matching commit", "", weightGrant{Revision: weightRevision, CommitID: prior}},
+		{"newer commit from approved", newer, weightGrant{Revision: weightRevision, Approved: true, Limit: 25096552544}},
+		{"newer commit from prior", newer, weightGrant{Revision: weightRevision, CommitID: prior}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newWeightServer(t)
+			s.status = weightStatus(t, "idle", nil)
+			l := s.managedLibrary(t)
+			tool := l.currentTool()
+			tool.Python = filepath.Join(tool.ModuleDirectory, "localmodels", "model_management.py")
+			_ = os.WriteFile(filepath.Join(tool.ModuleDirectory, "localmodels", "model_lifecycle.py"), nil, 0600)
+			writeModelSourceJSON(t, tool.StateDirectory, map[string]any{"schema": modelSourceSchema, "mode": "local", "runtime": "pi", "runtime_model": "localmodels-library/model"})
+			l.toolHandle = NewToolHandle(tool)
+			_ = writePrivateJSON(l.weights.path, map[string]weightGrant{weightModelID: tc.initial})
+			s.set(s.status, okEvent, func(w http.ResponseWriter, r *http.Request) bool {
+				if r.Method == http.MethodPost && r.URL.Path == libraryActions {
+					if tc.inject != "" {
+						l.weights.mu.Lock()
+						_ = l.weights.saveLocked(weightModelID, weightGrant{Revision: weightRevision, CommitID: tc.inject})
+						l.weights.mu.Unlock()
+					}
+					s.set(weightStatus(t, "absent", nil), okEvent, nil)
+				}
+				return false
+			})
+			if ref, ok := l.Act(t.Context(), Action{Name: ActionRemove, Model: weightModelID}, time.Now().Add(3*time.Second)); !ok || ref != nil {
+				t.Fatalf("ActionRemove ok=%v ref=%+v", ok, ref)
+			}
+			s.expect(t, map[string]any{"action": "remove", "model": weightModelID})
+			s.set(weightStatus(t, "idle", map[string]any{}), "", nil)
+			reinstalled := s.library(t, tool.ModuleDirectory)
+			if tc.inject != "" {
+				if got := reinstalled.weights.commits()[weightModelID].CommitID; got != tc.inject {
+					t.Fatalf("commit = %q, want %q", got, tc.inject)
+				}
+				return
+			}
+			if u := reinstalled.Snapshot().Models[0].WeightUpdate; u == nil || u.State != "available" || u.VerificationFailed != nil {
+				t.Fatalf("reinstalled offer = %+v, want available", u)
+			}
+			s.check(t, reinstalled, false)
+			s.expect(t)
+		})
+	}
+}
+
+func TestWeightUpdateEmptyRuntimeLocalSourceMatchesSelection(t *testing.T) {
+	restoreOK := `{"schema":"localmodels.model-lifecycle/v1","result":{"restored":["` + weightModelID + `"]}}`
+	s := newWeightServer(t)
+	s.status = stagedWeights(t, "idle")
+	l := s.managedLibrary(t)
+	tool := l.currentTool()
+	writeModelSourceJSON(t, tool.StateDirectory, map[string]any{"schema": modelSourceSchema, "mode": "local", "runtime": "pi", "runtime_model": ""})
+	_ = os.WriteFile(PlanFile(tool.StateDirectory), fmt.Appendf(nil, `{"model_id":%q}`, weightModelID), 0600)
+	_ = WriteResumeLocalModels(tool.StateDirectory, []string{weightModelID, weightOtherID})
+	gen := l.toolHandle.Generation()
+	intent := &weightRestoreIntent{model: weightModelID, jobID: "original", request: lifecycleRequest{Action: "restore", Fallback: weightModelID}, gen: gen}
+	approveWeight(t, l, ActionUpdateWeights, weightModelID)
+	s.onJob = func(w http.ResponseWriter, r *http.Request) bool {
+		s.mu.Lock()
+		ok := r.Method == http.MethodGet && s.actions[len(s.actions)-1]["action"] == "restore"
+		s.mu.Unlock()
+		if ok {
+			_, _ = fmt.Fprintf(w, "{\"data\":%s}\n{\"exit_code\":0}\n", restoreOK)
+		}
+		return ok
+	}
+	if res, err := l.restoreManaged(t.Context(), tool, gen, RestoreOptions{}, ReadOverlay(tool.StateDirectory), weightModelID); err != nil || !reflect.DeepEqual(res.Restored, []string{weightModelID}) {
+		t.Fatalf("restoreManaged = %+v, err = %v", res, err)
+	}
+	s.expect(t, weightRequest(weightModelID, "apply_staged"), map[string]any{"action": "restore", "fallback": weightModelID})
+	s.set(weightStatus(t, "idle", nil), restoreOK, nil)
+	l.weightRestore = intent
+	defer l.holdKit()()
+	l.resumeWeightRestore(t.Context(), s.client, gen, weightModelID, "original")
+	s.expect(t, map[string]any{"action": "restore", "fallback": weightModelID})
+	for _, tc := range []struct{ mode, runtime, model, plan string }{
+		{"subscription", "claude", "claude-sonnet-4-5", weightModelID},
+		{"local", "pi", "localmodels-library/other", weightModelID},
+		{"local", "pi", "", weightOtherID},
+		{"byok", "pi", "openai/gpt-4o", weightModelID},
+	} {
+		_ = os.Remove(filepath.Join(tool.StateDirectory, "model-source.json"))
+		writeModelSourceJSON(t, tool.StateDirectory, map[string]any{"schema": modelSourceSchema, "mode": tc.mode, "runtime": tc.runtime, "runtime_model": tc.model})
+		_ = os.WriteFile(PlanFile(tool.StateDirectory), fmt.Appendf(nil, `{"model_id":%q}`, tc.plan), 0600)
+		if intent.matchesSelection(tool.StateDirectory) {
+			t.Fatalf("matchesSelection(%+v) = true, want false", tc)
+		}
+	}
+	l.weightRestore = intent
+	l.resumeWeightRestore(t.Context(), s.client, gen, weightModelID, "original")
+	s.expect(t)
+	if ids, _ := ReadResumeLocalModels(tool.StateDirectory); !reflect.DeepEqual(ids, []string{weightOtherID}) {
+		t.Fatalf("byok switch resume queue = %v, want [%s]", ids, weightOtherID)
+	}
+}
