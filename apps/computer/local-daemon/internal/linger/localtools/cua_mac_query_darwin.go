@@ -37,12 +37,13 @@ import (
 var macCGQuerySwiftSource string
 
 const (
-	macCGQueryProtocol       = "linger-cg-query-v1"
-	macHelperCompileTimeout  = 15 * time.Second
-	macHelperXcodeTimeout    = 2 * time.Second
-	macHelperMaxBinaryRead   = 32 << 20
-	macHelperScannerInitSize = 64 * 1024
-	macHelperScannerMaxSize  = 4 * 1024 * 1024
+	macCGQueryProtocol           = "linger-cg-query-v1"
+	macCGQueryDesktopTakeoverCap = "desktop_takeover_v1"
+	macHelperCompileTimeout      = 15 * time.Second
+	macHelperXcodeTimeout        = 2 * time.Second
+	macHelperMaxBinaryRead       = 32 << 20
+	macHelperScannerInitSize     = 64 * 1024
+	macHelperScannerMaxSize      = 4 * 1024 * 1024
 )
 
 var (
@@ -50,6 +51,7 @@ var (
 	errMacQueryHelperUnavailable      = errors.New("macos query helper unavailable")
 	errMacQueryHelperBadBanner        = errors.New("macos query helper invalid ready banner")
 	errMacQueryHelperHandshakeTimeout = errors.New("macos query helper handshake timed out")
+	errMacQueryUnsupportedOp          = errors.New("macos query helper unsupported op")
 
 	macQueryHelperLookupTimeout   = macLookupTimeout
 	macQueryHelperHandshakeBudget = 2 * time.Second
@@ -78,9 +80,10 @@ type macCGQueryProcess struct {
 	writeMu   sync.Mutex
 	stdin     io.WriteCloser
 
-	mu      sync.Mutex
-	closed  bool
-	pending map[uint64]chan macCGQueryReply
+	mu           sync.Mutex
+	closed       bool
+	capabilities map[string]bool
+	pending      map[uint64]chan macCGQueryReply
 
 	nextID atomic.Uint64
 	done   chan struct{}
@@ -149,11 +152,23 @@ func (p *macCGQueryProcess) readLoop(stdout io.Reader, readyCh chan<- error) {
 		return
 	}
 	var banner struct {
-		Ready string `json:"ready"`
+		Ready        string   `json:"ready"`
+		Capabilities []string `json:"capabilities"`
 	}
 	if err := json.Unmarshal(scanner.Bytes(), &banner); err != nil || banner.Ready != macCGQueryProtocol {
 		readyCh <- errMacQueryHelperBadBanner
 		return
+	}
+	if len(banner.Capabilities) > 0 {
+		caps := make(map[string]bool, len(banner.Capabilities))
+		for _, capName := range banner.Capabilities {
+			if capName = strings.TrimSpace(capName); capName != "" {
+				caps[capName] = true
+			}
+		}
+		p.mu.Lock()
+		p.capabilities = caps
+		p.mu.Unlock()
 	}
 	readyCh <- nil
 
@@ -192,6 +207,24 @@ func (p *macCGQueryProcess) failAllPending(err error) {
 	for _, ch := range pending {
 		ch <- macCGQueryReply{err: err}
 	}
+}
+
+func (p *macCGQueryProcess) supportsCapability(name string) bool {
+	if p == nil || name == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.closed && p.capabilities[name]
+}
+
+func (p *macCGQueryProcess) clearCapability(name string) {
+	if p == nil || name == "" {
+		return
+	}
+	p.mu.Lock()
+	delete(p.capabilities, name)
+	p.mu.Unlock()
 }
 
 func (p *macCGQueryProcess) isClosed() bool {
@@ -265,7 +298,10 @@ func (p *macCGQueryProcess) call(ctx context.Context, payload map[string]any) (j
 		}
 		if !reply.ok {
 			if reply.errMsg == "unsupported_op" {
-				return nil, fmt.Errorf("macos query helper error: %s: %w", reply.errMsg, errNotSent)
+				if opName, _ := payload["op"].(string); opName == "hid_idle_seconds" || opName == "window_input_probe" || opName == "window_bring_to_front" || opName == "window_inject_input" {
+					p.clearCapability(macCGQueryDesktopTakeoverCap)
+				}
+				return nil, fmt.Errorf("macos query helper error: %s: %w: %w", reply.errMsg, errMacQueryUnsupportedOp, errNotSent)
 			}
 			if reply.errMsg != "" {
 				return nil, fmt.Errorf("macos query helper error: %s", reply.errMsg)
@@ -305,12 +341,7 @@ type macCGQueryClient struct {
 
 var defaultMacCGQueryClient = &macCGQueryClient{}
 
-func macQueryNativeExpected(ctx context.Context) bool {
-	if bundled := strings.TrimSpace(macQueryDiscoverBundledHelper()); bundled != "" {
-		if key, ok := bundledCandidateKey(bundled); ok && !defaultMacCGQueryClient.isBundledRejected(key) && binarySupportsQueryDaemon(bundled) {
-			return true
-		}
-	}
+func macQueryCompiledFallbackAvailable(ctx context.Context) bool {
 	if defaultMacCGQueryClient.isCompiledRejected(embeddedQueryBinaryDigest()) {
 		return false
 	}
@@ -324,6 +355,36 @@ func macQueryNativeExpected(ctx context.Context) bool {
 	}
 	info, err := os.Stat(swiftc)
 	return err == nil && !info.IsDir() && info.Mode()&0o111 != 0
+}
+
+func macQueryNativeExpected(ctx context.Context) bool {
+	if bundled := strings.TrimSpace(macQueryDiscoverBundledHelper()); bundled != "" {
+		if key, ok := bundledCandidateKey(bundled); ok && !defaultMacCGQueryClient.isBundledRejected(key) && binarySupportsQueryDaemon(bundled) {
+			return true
+		}
+	}
+	return macQueryCompiledFallbackAvailable(ctx)
+}
+
+// macQueryDesktopTakeoverSupported reports whether the active or selected
+// macOS query helper supports desktop window takeover operations
+// (window_input_probe, window_bring_to_front, window_inject_input). Under V2
+// 2+1 hot-updates where a newer Daemon runs alongside an older bundled
+// LingerWindowShare.app, this fails closed to false instead of advertising
+// broken desktop takeover.
+func macQueryDesktopTakeoverSupported(ctx context.Context) bool {
+	defaultMacCGQueryClient.mu.Lock()
+	proc := defaultMacCGQueryClient.proc
+	defaultMacCGQueryClient.mu.Unlock()
+	if proc != nil && !proc.isClosed() {
+		return proc.supportsCapability(macCGQueryDesktopTakeoverCap)
+	}
+	if bundled := strings.TrimSpace(macQueryDiscoverBundledHelper()); bundled != "" {
+		if key, ok := bundledCandidateKey(bundled); ok && !defaultMacCGQueryClient.isBundledRejected(key) && binarySupportsQueryDaemon(bundled) {
+			return binarySupportsDesktopTakeover(bundled)
+		}
+	}
+	return macQueryCompiledFallbackAvailable(ctx)
 }
 
 func macQueryHelperActive() bool {
@@ -468,6 +529,27 @@ func binarySupportsQueryDaemon(path string) bool {
 		return bytes.Contains(data, []byte(macCGQueryProtocol))
 	}
 	return true
+}
+
+// binarySupportsDesktopTakeover verifies that a bundled helper binary (or test
+// script) includes the desktop window takeover ops rather than an older
+// query-daemon binary that only answers window_display_info/AX queries.
+func binarySupportsDesktopTakeover(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, macHelperMaxBinaryRead))
+	if err != nil || len(data) == 0 {
+		return false
+	}
+	if isMachOBinary(data) {
+		return bytes.Contains(data, []byte(macCGQueryProtocol)) &&
+			bytes.Contains(data, []byte("window_inject_input"))
+	}
+	return bytes.Contains(data, []byte(macCGQueryDesktopTakeoverCap)) ||
+		bytes.Contains(data, []byte("window_inject_input"))
 }
 
 func validOwnedExecutableFile(path string) bool {
@@ -1063,4 +1145,133 @@ func queryMacPasteboardRestore(ctx context.Context, expectedCount int64, archive
 		"archive":        archive,
 	})
 	return err
+}
+
+type macWindowInputProbe struct {
+	AXTrusted          bool    `json:"ax_trusted"`
+	PostEventAccess    bool    `json:"post_event_access"`
+	Found              bool    `json:"found"`
+	OnScreen           bool    `json:"on_screen"`
+	Layer              int     `json:"layer"`
+	Alpha              float64 `json:"alpha"`
+	X                  float64 `json:"x"`
+	Y                  float64 `json:"y"`
+	Width              float64 `json:"width"`
+	Height             float64 `json:"height"`
+	FrontmostPID       int     `json:"frontmost_pid"`
+	TopmostLayer0WID   int64   `json:"topmost_layer0_wid"`
+	TopmostLayer0PID   int     `json:"topmost_layer0_pid"`
+	FrontAllowed       bool    `json:"front_allowed"`
+	SystemPromptActive bool    `json:"system_prompt_active"`
+	SecureInput        bool    `json:"secure_input"`
+	FocusEditable      bool    `json:"focus_editable"`
+	FocusID            string  `json:"focus_id"`
+	PointOccluded      bool    `json:"point_occluded"`
+	PointSystemPrompt  bool    `json:"point_system_prompt"`
+}
+
+type macWindowBringToFrontResult struct {
+	OK   bool   `json:"ok"`
+	Code string `json:"code"`
+	macWindowInputProbe
+}
+
+type macWindowInjectInputRequest struct {
+	PID               int
+	WindowID          uint32
+	Action            string
+	HasExpectedBounds bool
+	ExpectedX         float64
+	ExpectedY         float64
+	ExpectedW         float64
+	ExpectedH         float64
+	NX                float64
+	NY                float64
+	ToNX              float64
+	ToNY              float64
+	Text              string
+}
+
+type macWindowInjectInputResult struct {
+	OK                 bool   `json:"ok"`
+	Code               string `json:"code"`
+	FrontAllowed       bool   `json:"front_allowed"`
+	SecureInput        bool   `json:"secure_input"`
+	SystemPromptActive bool   `json:"system_prompt_active"`
+	FocusEditable      bool   `json:"focus_editable"`
+	FocusID            string `json:"focus_id"`
+}
+
+func queryMacHIDIdleSeconds(ctx context.Context) (float64, error) {
+	raw, err := defaultMacCGQueryClient.query(ctx, map[string]any{
+		"op": "hid_idle_seconds",
+	})
+	if err != nil {
+		return 0, err
+	}
+	var secs float64
+	if err := json.Unmarshal(raw, &secs); err != nil {
+		return 0, err
+	}
+	return secs, nil
+}
+
+func queryMacWindowInputProbe(ctx context.Context, pid int, windowID uint32) (macWindowInputProbe, error) {
+	raw, err := defaultMacCGQueryClient.query(ctx, map[string]any{
+		"op":        "window_input_probe",
+		"pid":       pid,
+		"window_id": int64(windowID),
+	})
+	if err != nil {
+		return macWindowInputProbe{}, err
+	}
+	var probe macWindowInputProbe
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return macWindowInputProbe{}, err
+	}
+	return probe, nil
+}
+
+func queryMacWindowBringToFront(ctx context.Context, pid int, windowID uint32) (macWindowBringToFrontResult, error) {
+	raw, err := defaultMacCGQueryClient.queryOnceNoRetry(ctx, map[string]any{
+		"op":        "window_bring_to_front",
+		"pid":       pid,
+		"window_id": int64(windowID),
+	})
+	if err != nil {
+		return macWindowBringToFrontResult{}, err
+	}
+	var res macWindowBringToFrontResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return macWindowBringToFrontResult{}, err
+	}
+	return res, nil
+}
+
+func queryMacWindowInjectInput(ctx context.Context, req macWindowInjectInputRequest) (macWindowInjectInputResult, error) {
+	payload := map[string]any{
+		"op":                  "window_inject_input",
+		"pid":                 req.PID,
+		"window_id":           int64(req.WindowID),
+		"action":              req.Action,
+		"has_expected_bounds": req.HasExpectedBounds,
+		"expected_x":          req.ExpectedX,
+		"expected_y":          req.ExpectedY,
+		"expected_w":          req.ExpectedW,
+		"expected_h":          req.ExpectedH,
+		"nx":                  req.NX,
+		"ny":                  req.NY,
+		"to_nx":               req.ToNX,
+		"to_ny":               req.ToNY,
+		"text":                req.Text,
+	}
+	raw, err := defaultMacCGQueryClient.queryOnceNoRetry(ctx, payload)
+	if err != nil {
+		return macWindowInjectInputResult{}, err
+	}
+	var res macWindowInjectInputResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return macWindowInjectInputResult{}, err
+	}
+	return res, nil
 }
