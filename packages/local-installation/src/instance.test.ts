@@ -1,20 +1,30 @@
+import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import net from "node:net";
-import { parseEnv } from "node:util";
+import { pathToFileURL } from "node:url";
+import { parseEnv, promisify } from "node:util";
 import { afterEach, expect, it } from "vitest";
 import { prepareLiveKitSettings } from "./native-livekit.js";
 import { expectPrivate } from "./test-support/private.js";
 import {
   type Instance,
   atomicPrivate,
+  browserTakeoverSecretFile,
+  browserTakeoverSocketPath,
+  ensureBrowserTakeoverBridgeEnv,
+  ensureBrowserTakeoverSecret,
   initializeInstance,
   loadInstance,
+  readBrowserTakeoverSecret,
   readLocalIdentityKey,
   withInstanceLock,
   writeModelConfig,
 } from "./instance.js";
+
+const execFileAsync = promisify(execFile);
 const homes: string[] = [];
 async function home() {
   const value = await mkdtemp(path.join(tmpdir(), "linger-instance-"));
@@ -91,6 +101,140 @@ it("gives every instance its own private identity key outside services.env", asy
   ).not.toContain("TEAMHUB_LOCAL_IDENTITY_KEY");
   await initializeInstance({ name: "one", home: root });
   expect(await readLocalIdentityKey(one.root)).toBe(first);
+});
+it("creates a private takeover bridge secret on demand with Unix sockets on macOS/Linux and Named Pipes on Windows", async () => {
+  const root = await home();
+  const instance = await initializeInstance({ name: "takeover", home: root });
+  // Initializing an instance must not eagerly generate a managed takeover
+  // secret so standalone deployments never get unmanaged credentials.
+  expect(await readBrowserTakeoverSecret(instance.root)).toBeUndefined();
+  expect(
+    browserTakeoverSocketPath(instance.root, { platform: "freebsd" }),
+  ).toBeUndefined();
+
+  const shortTmp = "/tmp";
+  for (const platform of ["darwin", "linux"] as const) {
+    const bridge = await ensureBrowserTakeoverBridgeEnv(instance.root, {
+      platform,
+      tempDir: shortTmp,
+    });
+    expect(bridge).toBeDefined();
+    expect(bridge!.LINGER_BROWSER_TAKEOVER_SECRET).toMatch(/^[a-f0-9]{64}$/);
+    expect(
+      Buffer.byteLength(bridge!.LINGER_BROWSER_TAKEOVER_SOCKET, "utf8"),
+    ).toBeLessThanOrEqual(100);
+    expect(await readBrowserTakeoverSecret(instance.root)).toBe(
+      bridge!.LINGER_BROWSER_TAKEOVER_SECRET,
+    );
+    await expectPrivate(browserTakeoverSecretFile(instance.root));
+    await expectPrivate(
+      path.dirname(bridge!.LINGER_BROWSER_TAKEOVER_SOCKET),
+      "directory",
+    );
+    if (
+      bridge!.LINGER_BROWSER_TAKEOVER_SOCKET.startsWith(
+        `${path.resolve(shortTmp)}${path.sep}lgr-bt-`,
+      )
+    ) {
+      await rm(path.dirname(bridge!.LINGER_BROWSER_TAKEOVER_SOCKET), {
+        recursive: true,
+        force: true,
+      });
+    }
+  }
+  expect(
+    await readFile(path.join(instance.root, "services.env"), "utf8"),
+  ).not.toContain("LINGER_BROWSER_TAKEOVER_SECRET");
+
+  // Long instance paths fall back to a short user-owned directory under tempDir on Unix.
+  const deepRoot = path.join(root, "a".repeat(90), "instances", "desktop");
+  for (const platform of ["darwin", "linux"] as const) {
+    const fallbackSocket = browserTakeoverSocketPath(deepRoot, {
+      platform,
+      tempDir: shortTmp,
+    });
+    expect(fallbackSocket).toBeDefined();
+    expect(
+      fallbackSocket!.startsWith(`${path.resolve(shortTmp)}${path.sep}lgr-bt-`),
+    ).toBe(true);
+    expect(Buffer.byteLength(fallbackSocket!, "utf8")).toBeLessThanOrEqual(100);
+  }
+
+  // Windows uses a deterministic Named Pipe without attempting to mkdir \\.\pipe.
+  const winPipeA = browserTakeoverSocketPath(
+    "C:\\Users\\Alice\\AppData\\Local\\Linger\\instances\\desktop",
+    { platform: "win32" },
+  );
+  const winPipeB = browserTakeoverSocketPath(
+    "c:/users/alice/appdata/local/linger/instances/desktop/",
+    { platform: "win32" },
+  );
+  expect(winPipeA).toMatch(/^\\\\\.\\pipe\\linger-bt-[a-f0-9]{32}$/);
+  expect(winPipeB).toBe(winPipeA);
+  const winBridge = await ensureBrowserTakeoverBridgeEnv(instance.root, {
+    platform: "win32",
+  });
+  expect(winBridge).toBeDefined();
+  expect(winBridge!.LINGER_BROWSER_TAKEOVER_SOCKET).toMatch(
+    /^\\\\\.\\pipe\\linger-bt-[a-f0-9]{32}$/,
+  );
+  expect(winBridge!.LINGER_BROWSER_TAKEOVER_SECRET).toBe(
+    await readBrowserTakeoverSecret(instance.root),
+  );
+});
+
+it("converges concurrent browser takeover secret initialization across callers and processes", async () => {
+  const root = await home();
+  const instance = await initializeInstance({
+    name: "takeover-race",
+    home: root,
+  });
+  expect(await readBrowserTakeoverSecret(instance.root)).toBeUndefined();
+
+  // In-process concurrent callers on an upgraded instance missing the secret
+  // must all observe the exact same generated secret.
+  const inProcess = await Promise.all(
+    Array.from({ length: 12 }, () =>
+      ensureBrowserTakeoverSecret(instance.root),
+    ),
+  );
+  const diskInProcess = await readBrowserTakeoverSecret(instance.root);
+  expect(diskInProcess).toMatch(/^[a-f0-9]{64}$/);
+  for (const secret of inProcess) {
+    expect(secret).toBe(diskInProcess);
+  }
+  await expectPrivate(browserTakeoverSecretFile(instance.root));
+
+  // Cross-process race: remove the secret to simulate an older instance
+  // upgrading, then launch parallel child processes simultaneously.
+  await rm(browserTakeoverSecretFile(instance.root), { force: true });
+  const require = createRequire(import.meta.url);
+  const tsxImport = pathToFileURL(require.resolve("tsx")).href;
+  const instanceUrl = pathToFileURL(
+    path.resolve(import.meta.dirname, "instance.ts"),
+  ).href;
+  const workerCode = `
+    import { ensureBrowserTakeoverSecret } from ${JSON.stringify(instanceUrl)};
+    const secret = await ensureBrowserTakeoverSecret(process.env.TARGET_ROOT);
+    process.stdout.write(secret);
+  `;
+  const results = await Promise.all(
+    Array.from({ length: 4 }, () =>
+      execFileAsync(
+        process.execPath,
+        ["--import", tsxImport, "--input-type=module", "-e", workerCode],
+        {
+          env: { ...process.env, TARGET_ROOT: instance.root },
+        },
+      ),
+    ),
+  );
+  const diskCrossProcess = await readBrowserTakeoverSecret(instance.root);
+  expect(diskCrossProcess).toMatch(/^[a-f0-9]{64}$/);
+  for (const result of results) {
+    expect(result.stdout.trim()).toBe(diskCrossProcess);
+  }
+  await expectPrivate(browserTakeoverSecretFile(instance.root));
 });
 it("rejects path traversal names and invalid ports", async () => {
   const root = await home();

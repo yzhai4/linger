@@ -524,6 +524,10 @@ func (b *takeoverBridge) serveLiveViewportFrame(w http.ResponseWriter, r *http.R
 		w.WriteHeader(http.StatusConflict)
 		return
 	}
+	if op.viewportPageGen.Load() != captureGen {
+		w.WriteHeader(http.StatusConflict)
+		return
+	}
 	sum := sha256.Sum256(jpegBytes)
 	op.viewportFrameMu.Lock()
 	if !op.viewportHasFrame || sum != op.viewportFrameHash || op.viewportFramePageGen != captureGen {

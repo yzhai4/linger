@@ -253,16 +253,19 @@ or it answers 400 `PUSH_SERVICE_NOT_ALLOWED`.
 
 ### Browser takeover
 
-A paired phone can control a waiting task tab on a Mac running both TeamHub
-and the Computer Daemon. Linger Desktop on macOS wires
+A paired phone can control a waiting task tab on a macOS, Windows, or Linux
+host running both TeamHub and the Computer Daemon. Linger Desktop wires
 `LINGER_BROWSER_TAKEOVER_SOCKET` and `LINGER_BROWSER_TAKEOVER_SECRET`
-automatically for its local installation (using a private `0700` directory and
-an instance-scoped `0600` random secret kept outside `services.env`,
+automatically for its local installation on macOS, Windows, and Linux once the
+active daemon binary advertises support via `capabilities` (using a private
+`0700` Unix socket directory on macOS/Linux, a deterministic owner-only Named
+Pipe `\\.\pipe\linger-bt-<32hex>` verified by server owner SID on Windows, and
+an instance-scoped private random secret kept outside `services.env`,
 `native.env`, and all Agent environments). Standalone deployments can enable
-it manually by setting `LINGER_BROWSER_TAKEOVER_SOCKET` to the same absolute
-Unix socket path (`0600` socket inside a `0700` user-owned directory) and
-supplying the same random `LINGER_BROWSER_TAKEOVER_SECRET` of at least 32
-bytes to both TeamHub and the Computer Daemon.
+it manually by setting `LINGER_BROWSER_TAKEOVER_SOCKET` to the same private
+Unix socket path (macOS/Linux) or `\\.\pipe\linger-bt-<hex>` Named Pipe name
+(Windows) and supplying the same random `LINGER_BROWSER_TAKEOVER_SECRET` of at
+least 32 bytes to both TeamHub and the Computer Daemon.
 
 The phone polls `GET /v0/rooms/{roomId}/browser-takeover` inside its Noise
 session. The response has a nullable `takeover` with the opaque request ID,
@@ -356,9 +359,10 @@ receipt. The only at-most-once input guard is the consumed frame version.
 
 ## Live computer viewport supervision
 
-Paired macOS Computers also expose read-only live computer supervision over the
-same private authenticated Daemon socket and `ListBrowserTakeoverRuns`
-authorization path:
+Paired macOS, Windows, and Linux Computers also expose read-only live computer
+supervision over the same private authenticated Daemon IPC bridge (Unix socket
+on macOS/Linux, owner-verified Named Pipe on Windows) and
+`ListBrowserTakeoverRuns` authorization path:
 
 - `GET /v0/rooms/{roomId}/live-viewport` returns lightweight metadata
   (`{ viewport: LiveViewportState | null, viewports: LiveViewportState[] }`)
@@ -372,28 +376,37 @@ authorization path:
   `decisionId` and `hasCover`) so the phone can upgrade in place (or save the
   static cover and settle via `done`/`skipped` when `source: "user_chrome"` has
   `canTakeover: false`). `user_chrome` reports `canObserveFrame: true` once an
-  extension-owned tab session is active and captures strictly that owned tab
-  through the active Playwright MCP relay without capturing unrelated Chrome
-  windows. When the bridge is unconfigured (older or non-macOS hosts), TeamHub
-  returns `404`.
+  extension-owned tab session is active on macOS or Windows and captures
+  strictly that owned tab through the active Playwright MCP relay without
+  capturing unrelated Chrome windows. Linux supports browser live viewport and
+  takeover/blocker flows in graphical sessions (including Wayland sessions
+  where X11 desktop automation is unavailable), while Linux native desktop
+  window capture remains unsupported (`canObserveFrame: false`). When the bridge
+  is unconfigured (for example on older Daemons or standalone hosts without
+  paired bridge env), TeamHub returns `404`.
 - `GET /v0/rooms/{roomId}/live-viewport/{sessionId}/frame?maxWidth=960&quality=70`
   captures one read-only JPEG frame on demand from the active Agent Chrome
   (ephemeral read-only CDP session that awaits `Target.detachFromTarget` and
   never modifies viewport metrics or interrupts Playwright), active everyday
-  Chrome (`user_chrome`, tab-scoped `browser_take_screenshot` through the
-  extension-owned tab relay), or macOS native window (`SCScreenshotManager.captureImage`, requiring an explicit non-zero
-  `windowID` and capped at 2 MiB). Supports `If-None-Match` and optional
+  Chrome (`user_chrome`, tab-scoped in-memory `browser_observe_screenshot`
+  through the extension-owned tab relay), macOS native windows
+  (`SCScreenshotManager.captureImage`, requiring an explicit non-zero
+  `windowID` and capped at 2 MiB), or Windows native windows
+  (`PrintWindow(..., PW_RENDERFULLCONTENT)` with `flags=0` fallback, bound to
+  the tracked PID before and after capture and refusing frames whenever Windows
+  is locked or on a secure desktop). Supports `If-None-Match` and optional
   `sinceVersion` returning `304 Not Modified` when the frame content is
   unchanged, or `200 image/jpeg` with `ETag`, `X-Frame-Width`, `X-Frame-Height`,
   `X-Frame-Version`, and `Cache-Control: no-store`. Ended sessions return `410`
-  and temporarily unobservable or takeover-active states return `409` (never
-  `404`, so clients do not cache a capability downgrade).
+  and temporarily unobservable, mid-navigation, or takeover-active states
+  return `409` (never `404`, so clients do not cache a capability downgrade).
 - `POST /v0/rooms/{roomId}/live-viewport/{sessionId}/control` (with
   `Idempotency-Key` and `{ "action": "pause" | "resume" }`) toggles the
-  Operation's `pauseGate` (decoupled from the desktop floating PiP toggle),
-  forwards `{"paused": bool}` to `windowShareWatcher` for compatibility with
-  older desktop PiP helpers (the current buttonless `FloatingPIP.setExternalPaused`
-  is a no-op), and returns
+  Operation's cross-platform `pauseGate` (active on macOS, Windows, and Linux
+  whenever the bridge is enabled, decoupled from the macOS desktop floating PiP
+  toggle), forwards `{"paused": bool}` to `windowShareWatcher` on macOS for
+  compatibility with older desktop PiP helpers (the current buttonless
+  `FloatingPIP.setExternalPaused` is a no-op), and returns
   `{ "paused": boolean, "pauseBudgetRemainingSec": number }`. Exhausted pause
   budgets or non-pausable states return `409`; ended sessions return `410`.
 
@@ -602,30 +615,45 @@ does not need it: every phone uses the official Push Service.
    language, or with one the service has no text for, gets English alerts.
 2. The phone gives the grant and the Push Service's https origin, never the
    raw token, to its computer: `PUT /v0/me/phone/push-grant
-{"grant","service_url"}`.
+{"grant","service_url","push_public_key"?,"language"?}`. A phone that
+   supports native lock-screen preview decryption generates an independent
+   X25519 key pair (separate from its Noise session static key) and registers
+   the 32-byte public key (`push_public_key`, 43-character unpadded base64url)
+   and its interface `language`.
 3. When a Message is published, a database trigger on `room_events` enqueues
    a River job (`mobile.push`) in the same transaction whenever a phone holds
    a grant. The job (`internal/mobilepush`) decides whether the Message
    qualifies, as described below, and sends `POST <service_url>/v1/push/send
-{"grant","kind","handle"}`. A `410` or `401` answer drops the grant; a
-   `429` drops that alert.
+{"grant","kind","handle","ciphertext"?}`. When the target phone registered
+   a `push_public_key`, TeamHub seals a bounded UTF-8 JSON preview
+   (`{"title","subtitle"?,"body"}`, ≤ 600 bytes) into `ciphertext` using
+   ephemeral X25519 + static host X25519 + HKDF-SHA256 (`linger-push-preview/1`)
+   - ChaCha20-Poly1305 with AAD `host_id|room_id|event_id|kind`. A `410` or
+     `401` answer drops the grant; a `429` drops that alert.
 4. The Push Service checks the grant, that its Host ID matches the handle,
-   its expiry and quotas per device, whatever grant names it (30 a minute,
-   300 a day), and sends a
-   generic alert through Expo with enhanced push security on. The alert's
-   `collapseId` and Android `tag` are its kind and Room, so a Room's next
-   alert replaces the last instead of stacking, and `threadId` groups a
-   Room's alerts. A decision asks for `time-sensitive`, a reply `active`; iOS
-   treats `time-sensitive` as `active` while the app lacks that entitlement. It is
-   enabled by
+   its expiry, the optional `ciphertext` shape (without inspecting or logging
+   it), and quotas per device, whatever grant names it (30 a minute, 300 a
+   day), and sends a generic fallback alert through Expo with enhanced push
+   security on. When `ciphertext` is present, the Push Service attaches it as
+   `data.ct` and sets `mutableContent: true` so the phone's Notification
+   Service Extension / native messaging service decrypts and replaces the alert
+   locally without contacting the computer; older builds and failures fall back
+   to the generic text. Message alerts set `collapseId` and Android `tag` to a
+   40-byte hashed key `message:<hex(sha256(room_id + "\x00" + event_id)[:16])>`
+   (within APNs's 64-byte `apns-collapse-id` limit) with `threadId` set to
+   `<room_id>` so concurrent Agents stack per Room without overwriting each
+   other; `decision` and `verification` alerts still collapse per
+   `<kind>:<room_id>` (hashing `<room_id>` if longer than 64 bytes). A decision
+   asks for `time-sensitive`, a reply `active`; iOS treats `time-sensitive` as
+   `active` while the app lacks that entitlement. It is enabled by
    `RELAY_PUSH_SEAL_KEY` and `RELAY_PUSH_EXPO_ACCESS_TOKEN`
    (`apps/relay/README.md`).
 
-| Kind           | When                                                                                                             | Alert text (English)                              |
-| -------------- | ---------------------------------------------------------------------------------------------------------------- | ------------------------------------------------- |
-| `message`      | An Agent's turn ends with a reply in the Human's direct chat with it, or a group message that mentions the Human | "You have a new reply"                            |
-| `decision`     | A decision card for the Human is created                                                                         | "Linger needs your decision"                      |
-| `verification` | A task is waiting for its owner to verify a web page                                                             | "Your task is paused. Tap to return to the chat." |
+| Kind           | When                                                                                                              | Alert text (English)                              |
+| -------------- | ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------- |
+| `message`      | An Agent's turn ends with a non-continuing reply in the Human's direct chat, or a qualifying group/Thread message | "You have a new reply"                            |
+| `decision`     | A decision card for the Human is created                                                                          | "Linger needs your decision"                      |
+| `verification` | A task is waiting for its owner to verify a web page                                                              | "Your task is paused. Tap to return to the chat." |
 
 Verification alerts use the title "Take over the web page to verify" instead
 of the generic app name. Both title and body follow the grant language.
@@ -642,24 +670,44 @@ decisions only when the app is open.
 A phone hears about a turn once, not about each of its messages, and not
 while the Human is already looking:
 
-- A reply waits 30 seconds (`ReplyDelay`) and then alerts only if no later
-  Agent message in the direct chat superseded it, no Agent in the Room is
-  still running without having replied (for up to 10 minutes), and the
-  phone's Human has not read that far on any device. A decision alerts at
-  once, and only the phones of the Human it asks.
+- A finished reply (`continues = false`) waits 10 seconds (`ReplyDelay`) and
+  then alerts only if no later non-continuing, non-decision reply superseded it
+  (any later Agent reply in a direct chat, or a later reply from the same Agent
+  in a group chat that still addresses every Human directly addressed by the
+  earlier message), that Message's own Run (or author in the same Room/Thread
+  when no `local_run_id` is recorded) is not still running without having
+  replied (for up to 10 minutes), the Human is still an active participating
+  member of the Room, and the Human has not read that far on any device. A
+  blocking pending decision alerts at once, bypasses per-Room mute, and reaches
+  only the phones of the Human it asks; non-blocking `search_key` tips
+  (`setup_tip` / `quota_tip`) and already-settled or expired decision cards are
+  suppressed and never fall through to reply alerts.
+- Key non-message milestones (`mobile.milestone_push` River job) deliver
+  zero-delay `message` alerts with sealed previews when a foreground meta Run
+  fails abnormally without user cancellation or a prior final reply
+  (`run_failed_*`), or when a meeting capture finishes generating its summary
+  (`meeting_summary_*`).
 - Neither alerts while the phone's own Human looked at the Room in the last
   30 seconds; another member looking does not count.
   The Web sends `POST /v0/rooms/{id}/presence` every 20 seconds while a Room
   is visible and in use, and the phone does the same while a chat is on
   screen and the app is in front.
 - Each phone chooses, in Settings, Notifications, whether to hear about
-  replies and decisions, and whether to hear even while the Human is looking
-  at the chat elsewhere: `PUT /v0/me/phone/push-preferences
-{"replies","decisions","when_active"}`, by default on, on and off. A
-  change made offline is sent on the next session.
+  replies and decisions, whether to hear even while the Human is looking at
+  the chat elsewhere, its default group policy (`group_mode`: `mentions` by
+  default, `all`, or `none`), and whether to register a `push_public_key` for
+  end-to-end encrypted lock-screen previews: `GET` / `PUT
+/v0/me/phone/push-preferences`. Under `mentions`, a group or Thread message
+  alerts when it mentions the Human, replies to or quotes a Message authored by
+  the Human, or belongs to a Thread rooted at the Human's Message. A change
+  made offline is sent on the next session.
+- A Human may override any collaboration Room's group push policy via
+  `PUT /v0/rooms/{roomId}/push-mode` (`all`, `mentions`, `mute`, or `null` to
+  follow the phone's global `group_mode`); Threads inherit their parent
+  collaboration Room's override, while direct chats always alert.
 
 The `handle` is `{"host_id","room_id","event_id"}`: tapping the alert opens
-that computer and Room and reads the content through the session. A push
-reveals the kind of event and when it happened, never its content. Removing
-the phone or turning pushes off clears the grant; an old grant stops working
-when it expires.
+that computer and Room and reads the content through the session. Neither the
+Push Service nor Expo/APNs/FCM ever sees plaintext message content. Removing
+the phone or turning pushes off clears both the grant and `push_public_key`; an
+old grant stops working when it expires.
