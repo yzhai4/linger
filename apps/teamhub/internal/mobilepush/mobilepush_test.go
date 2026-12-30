@@ -82,6 +82,9 @@ func TestClassify(t *testing.T) {
 		{"the Human's own message", with(func(f *store.GetMobilePushMessageRow) { f.FromAgent = false }), phone, ""},
 		{"a runtime message", with(func(f *store.GetMobilePushMessageRow) { f.MessageKind = "agent_runtime" }), phone, ""},
 		{"a decision", with(func(f *store.GetMobilePushMessageRow) { f.HasDecision, f.DeciderActorIds = true, []string{human} }), phone, KindDecision},
+		{"a browser_takeover decision is suppressed to avoid dual push with VerificationAlerts", with(func(f *store.GetMobilePushMessageRow) {
+			f.HasDecision, f.DecisionKind, f.DeciderActorIds = true, "browser_takeover", []string{human}
+		}), phone, ""},
 		{"a filtered or settled decision card never falls through to reply push", with(func(f *store.GetMobilePushMessageRow) {
 			f.HasDecision, f.DeciderActorIds = true, nil
 		}), phone, ""},

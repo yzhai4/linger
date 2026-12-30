@@ -132,6 +132,11 @@ func (a *App) prepareLiveViewportResponse(ctx context.Context, tenantID string, 
 			result.Viewports = []httpapi.LiveViewportState{}
 		}
 	}
+	for i := range result.Viewports {
+		if result.Viewports[i].Takeover != nil {
+			a.attachTakeoverDecisionID(ctx, tenantID, result.Viewports[i].Takeover)
+		}
+	}
 	if len(result.Viewports) > 0 {
 		first := result.Viewports[0]
 		if first.Takeover != nil {
