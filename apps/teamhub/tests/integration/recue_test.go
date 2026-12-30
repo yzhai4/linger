@@ -12,6 +12,7 @@ import (
 )
 
 func TestReCueSharesOnlyAuthorizedEvidence(t *testing.T) {
+	allowParallelIntegrationTest(t)
 	judge := func(context.Context, proactive.EventJudgeRequest) (string, error) {
 		return strings.Repeat("Shared instructions. ", 9), nil
 	}

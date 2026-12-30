@@ -4,6 +4,10 @@ This fork experiments with the cost of decisions about connected-app events.
 It starts at upstream commit [ebf580c](https://github.com/simplexai-labs/linger/commit/ebf580c3e820849c92b17f46396a617fa5455a3b).
 The independent [ReCue research project](https://github.com/yzhai4/recue) stays separate.
 
+The [matched local comparison](recue-benchmark.md) found costly repeated
+send attempts and an incorrect tracking closure despite smaller initial
+prompts. Leave the switch off outside disposable test accounts.
+
 ## Try the switch
 
 TeamHub starts with ReCue off. In an existing development installation with
@@ -74,7 +78,7 @@ From `apps/teamhub`, with Go 1.26.5 and a managed test database for the last com
 ```sh
 go test ./internal/proactive ./internal/reminder ./tests/integration/layout -count=1
 make fmt-check
-go test ./tests/integration -count=1 -run '^Test(ReCueSharesOnlyAuthorizedEvidence|FirstQuietWakeWaitsForOrdinaryAgentReply|ProactiveRecordsOnlyAnotherMesWakeAnswers|ProactiveQueuedEventsAndWakesRespectGrantRevocation|ProactiveRoutinesEventsAndListeners)$'
+go test ./tests/integration -count=1 -parallel 2 -run '^Test(ReCueSharesOnlyAuthorizedEvidence|FirstQuietWakeWaitsForOrdinaryAgentReply|ProactiveRecordsOnlyAnotherMesWakeAnswers|ProactiveQueuedEventsAndWakesRespectGrantRevocation|ProactiveRoutinesEventsAndListeners)$'
 ```
 
 The database tests use the repository's isolated control database and run

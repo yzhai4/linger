@@ -1,0 +1,9 @@
+variant,slots,wave,archived,wakes,hidden_messages,input_tokens,output_tokens,teamhub_tokens,billed_calls,peak,overlap_s,chat_sent_s,chat_visible_latency_s,chat_status,alert_latency_s,alert_target,alert_hit,visible_proactive,unwanted,blocked_duplicate_sends,completed_tokens_through_180s,background_status,background_end_s,tokens_in_requests_started_after_hit,tokens_in_requests_with_duplicate_error_in_history
+stock,1,1,0,10,10,282511,845,283356,15,1,0,1.802,8.666,succeeded,60.852,1,1,3,2,0,283356,succeeded,91.875,121072,0
+stock,1,2,0,10,10,197947,293,198240,7,1,0,1.805,9.505,succeeded,,0,0,2,2,0,198240,succeeded,67.944,,0
+recue,1,1,6,4,1,710258,5578,715836,45,1,0,1.803,3.504,succeeded,41.021,1,1,1,0,30,593915,canceled,210.301,622002,609705
+recue,1,2,6,4,1,779365,2261,781626,27,1,0,1.805,6.518,succeeded,,0,0,1,1,20,644468,canceled,210.266,,771266
+stock,2,1,0,10,10,836892,2356,839248,36,2,9.6354,1.804,8.614,succeeded,17.877,1,1,4,3,27,722189,canceled,210.249,764544,677386
+stock,2,2,0,10,10,838387,1391,839778,20,2,12.2578,1.805,11.252,succeeded,,0,0,3,3,15,742925,canceled,210.338,,829425
+recue,2,1,6,4,1,829914,2901,832815,55,2,10.9952,1.805,7.943,succeeded,14.042,1,1,2,1,46,701523,canceled,210.137,793112,752060
+recue,2,2,6,4,1,885500,1650,887150,33,2,5.5107,1.805,5.344,succeeded,,0,0,1,1,27,759535,canceled,210.169,,876804
